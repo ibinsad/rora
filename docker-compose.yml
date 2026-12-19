@@ -53,12 +53,12 @@ services:
   semantic-router:
     image: ghcr.io/vllm-project/semantic-router/vllm-sr:latest
     profiles: ["routers"]
-    environment:
-      - ROUTER_CONFIG_PATH=/config/config.yaml
+    # The entrypoint only applies -gateway=standalone when $1 is a path or flag;
+    # with no args it execs the router in extproc mode, which rejects the
+    # canonical config (drain_timeout_seconds, per-listener model filters).
+    command: ["-gateway=standalone", "-listener-address=0.0.0.0"]
     ports:
       - "8080:8080"
-    volumes:
-      - ./config/semantic-router:/config:ro
     networks:
       - ai-net
 
@@ -98,17 +98,12 @@ services:
       - ai-net
 
   # ── profile: memory (optional self-hosted) ───────────────────────
-  openviking:
-    image: ghcr.io/openviking/openviking:latest
-    profiles: ["memory"]
-    env_file:
-      - path: .env
-        required: false
-    networks:
-      - ai-net
+  # OpenViking runs natively on the host (venv + watchdog task, :1933).
+  # RORA connects via OPENVIKING_URL=http://host.docker.internal:1933.
+  # Docker container removed to avoid exec format error and redundancy.
 
   graphiti:
-    image: ghcr.io/zepai/graphiti:latest
+    image: zepai/graphiti:latest
     profiles: ["memory"]
     env_file:
       - path: .env

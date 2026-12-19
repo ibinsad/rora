@@ -97,18 +97,47 @@ app.get("/api/upstream", (c) => {
   }
 });
 
-app.get("/api/status", (c) => {
+app.get("/api/status", async (c) => {
   const uptime_s = Math.round((Date.now() - STARTED_AT) / 1000);
+  
+  // Probe non-core services dynamically.
+  const probes: Array<{ name: string; url?: string; env?: string }> = [
+    { name: "semantic-router", env: "SEMANTIC_ROUTER_URL" },
+    { name: "harness-router", env: "HARNESS_ROUTER_URL" },
+    { name: "bifrost", env: "BIFROST_URL" },
+    { name: "openviking", env: "OPENVIKING_URL" },
+    { name: "graphiti", env: "GRAPHITI_URL" },
+  ];
+
+  const components: Array<{ name: string; status: string }> = [
+    { name: "control-plane", status: "ok" },
+    { name: "redis", status: "configured (profile core)" },
+    { name: "phoenix", status: "configured (profile core, :6006)" },
+  ];
+
+  for (const probe of probes) {
+    const url = process.env[probe.env ?? ""];
+    if (!url) {
+      components.push({ name: probe.name, status: "not configured" });
+      continue;
+    }
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      const r = await fetch(url.replace(/\/api\/harness$/, "/health"), { signal: controller.signal });
+      clearTimeout(timeout);
+      components.push({ name: probe.name, status: r.ok ? "healthy" : `unreachable (${r.status})` });
+    } catch (e) {
+      components.push({ name: probe.name, status: `error (${String(e).slice(0, 40)})` });
+    }
+  }
+
   return c.json({
     service: "rora",
     version: "0.1.0-pre-alpha",
     uptime_s,
     started_at: new Date(STARTED_AT).toISOString(),
-    components: [
-      { name: "control-plane", status: "ok" },
-      { name: "redis", status: "configured (profile core)" },
-      { name: "phoenix", status: "configured (profile core, :6006)" },
-    ],
+    components,
   });
 });
 

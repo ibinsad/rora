@@ -54,13 +54,13 @@ upstreams:
     repo: https://github.com/getzep/graphiti
     role: temporal knowledge graph memory
     mechanism: "time-bounded entity/relationship graphs for agent memory (memory profile)"
-    source: docker-compose.yml image ghcr.io/zepai/graphiti:latest
+    source: docker-compose.yml image zepai/graphiti:latest (Docker Hub; ghcr.io/zepai is not published)
     verified: true
   - name: OpenViking
     repo: https://github.com/volcengine/OpenViking
     role: context/memory layer
     mechanism: "agent context storage and retrieval service"
-    source: docker-compose.yml image ghcr.io/openviking/openviking:latest
+    source: docker-compose.yml image ghcr.io/volcengine/openviking:latest (official GHCR per docs.openviking.ai)
     verified: true
   - name: Docling
     repo: https://github.com/docling-project/docling-serve
