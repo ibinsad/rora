@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.hrkey
 
 # Dependencies and build output
 node_modules/

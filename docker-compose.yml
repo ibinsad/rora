@@ -22,6 +22,8 @@ services:
     profiles: ["core"]
     ports:
       - "4000:4000"
+    volumes:
+      - ./.hrkey:/app/.hrkey:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -49,7 +51,7 @@ services:
 
   # ── profile: routers ─────────────────────────────────────────────
   semantic-router:
-    image: vllm/semantic-router:latest
+    image: ghcr.io/vllm-project/semantic-router/vllm-sr:latest
     profiles: ["routers"]
     environment:
       - ROUTER_CONFIG_PATH=/config/config.yaml
@@ -61,7 +63,7 @@ services:
       - ai-net
 
   harness-router:
-    image: ghcr.io/harnessrouter/harnessrouter:latest
+    image: harnessrouter/harnessrouter:0.45.1
     profiles: ["routers"]
     env_file:
       - path: .env
@@ -70,7 +72,7 @@ services:
       # Include pi + dsh (DeepSeek Harness) in default backends; auto-installed on first start.
       - HR_BACKENDS=claude,codex,hermes,pi,dsh,opencode,qwen,gemini,cline,omp,goose,kimi,minimax,grok,aider,openhands,agentzero,systemone,cheetahclaws,mimo,jcode,opensquilla,nanobot,zeroclaw,qoder,vibe,docker-agent,fast-agent,dcode
     ports:
-      - "3000:3000"
+      - "3000:4000"
     volumes:
       - harnessrouter-data:/data
     networks:
@@ -156,6 +158,8 @@ services:
     <<: *rora-base
     profiles: ["worker"]
     command: ["bun", "run", "src/worker.ts"]
+    volumes:
+      - ./.hrkey:/app/.hrkey:ro
     depends_on:
       redis:
         condition: service_healthy

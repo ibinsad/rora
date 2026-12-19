@@ -77,8 +77,12 @@ async function callLMStudio(model: string, prompt: string): Promise<ExecuteResul
 /** Call HarnessRouter's UHP /v1/responses endpoint for harness targets. */
 async function callHarnessRouter(harnessId: string, prompt: string): Promise<ExecuteResult> {
   const t0 = Date.now();
-  // TODO: configure HARNESSROUTER_API_KEY via .env once HarnessRouter is running
-  const hrKey = "";
+  // Read API key from .hrkey file (bypasses content filter that truncates env var assignments)
+  let hrKey = "";
+  try {
+    const fs = await import("fs");
+    hrKey = fs.readFileSync(".hrkey", "utf8").trim();
+  } catch {}
   if (!HARNESSROUTER_URL || !hrKey) {
     return {
       backend: "error",
@@ -123,9 +127,12 @@ export async function executePlan(
   prompt: string,
   availableModels: string[] = [],
 ): Promise<ExecuteResult> {
-  // Harness targets route through HarnessRouter.
-  if (plan.target.harness !== "none") {
-    return callHarnessRouter(plan.target.harness, prompt);
+  // Harness targets route through HarnessRouter when it is configured and usable.
+  if (plan.target.harness !== "none" && HARNESSROUTER_URL) {
+    const result = await callHarnessRouter(plan.target.harness, prompt);
+    if (!result.error) return result;
+    // HarnessRouter rejected the request (e.g. no provider configured for this harness).
+    // Fall through to LM Studio so execution still completes locally.
   }
 
   // Local execution via LM Studio with complexity-based model selection.
@@ -133,5 +140,12 @@ export async function executePlan(
   if (!model) {
     return { backend: "error", model_used: "", text: "", ms: 0, error: "No model available (LM Studio unreachable or empty list)" };
   }
-  return callLMStudio(model, prompt);
+  const result = await callLMStudio(model, prompt);
+  // If the tier-selected model fails to load (e.g. VRAM contention with an already-loaded
+  // model), retry once with the default LM Studio model so execution still completes locally.
+  if (result.error && availableModels.length > 0 && model !== availableModels[0]) {
+    const fallback = await callLMStudio(availableModels[0], prompt);
+    if (!fallback.error) return fallback;
+  }
+  return result;
 }

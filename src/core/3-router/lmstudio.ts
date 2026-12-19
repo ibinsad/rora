@@ -8,11 +8,16 @@
  */
 
 const LMSTUDIO_URL = process.env.LMSTUDIO_URL ?? "http://host.docker.internal:1234/v1";
+// Native LM Studio API base (strip trailing /v1): exposes richer metadata than the OpenAI-compatible endpoint.
+const LMSTUDIO_BASE = LMSTUDIO_URL.replace(/\/v1\/?$/, "");
 
 export interface LmsModel {
   id: string;
   object: string;
   owned_by: string;
+  type?: string; // llm | vlm | embeddings (native API)
+  state?: string; // loaded | not-loaded
+  max_context_length?: number;
 }
 
 export interface ModelSwitchPlan {
@@ -22,13 +27,27 @@ export interface ModelSwitchPlan {
   action_required: "operator_confirm" | "auto"; // auto only for load, never unload
 }
 
-/** List available models from LM Studio. */
+/**
+ * List chat-capable models from LM Studio's native API.
+ *
+ * Filters out entries that cannot serve chat completions on their own:
+ * - LoRA adapters (e.g. qwen4-anti-loop): listed as type "llm" but have no
+ *   max_context_length and fail to load standalone ("Failed to load model").
+ * - Embedding-only models (type "embeddings").
+ *
+ * Criterion is metadata-based (not name-hardcoded), so it stays machine-adaptive:
+ * only llm/vlm entries with a declared context length are selectable for execution.
+ */
 export async function listModels(): Promise<LmsModel[]> {
   try {
-    const r = await fetch(`${LMSTUDIO_URL}/models`);
+    const r = await fetch(`${LMSTUDIO_BASE}/api/v0/models`);
     if (!r.ok) return [];
     const data = (await r.json()) as { data?: LmsModel[] };
-    return data.data ?? [];
+    return (data.data ?? []).filter(
+      (m) =>
+        (m.type === "llm" || m.type === "vlm") &&
+        typeof m.max_context_length === "number",
+    );
   } catch {
     return [];
   }
