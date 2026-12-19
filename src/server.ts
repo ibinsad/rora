@@ -5,6 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
+import { listModels, suggestSwitch } from "./core/3-router/lmstudio";
 
 const app = new Hono();
 const STARTED_AT = Date.now();
@@ -107,6 +108,24 @@ app.get("/api/status", (c) => {
       { name: "phoenix", status: "configured (profile core, :6006)" },
     ],
   });
+});
+
+// --- LM Studio dynamic model switching ---
+
+app.get("/api/models", async (c) => {
+  const models = await listModels();
+  return c.json({
+    lmstudio_url: process.env.LMSTUDIO_URL ?? "http://host.docker.internal:1234/v1",
+    count: models.length,
+    models: models.map((m) => m.id),
+  });
+});
+
+app.get("/api/model-suggest", async (c) => {
+  const prompt = c.req.query("prompt") ?? "";
+  const models = await listModels();
+  const plan = suggestSwitch(models, prompt);
+  return c.json({ suggestion: plan, available: models.map((m) => m.id) });
 });
 
 // --- Panel UI ---
