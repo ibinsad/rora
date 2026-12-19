@@ -1,0 +1,6 @@
+# RORA application registry (dimension 1: virtual keys and grants per app).
+apps:
+  - id: hermes-desktop
+    grants: [chat, plan, memory-read]
+  - id: coding-agent
+    grants: [chat, plan, harness, mcp-tools]

@@ -1,0 +1,5 @@
+# Stub config for vllm-project/semantic-router (profile: routers).
+# Real deployment pulls this file into the semantic-router container.
+mode: shadow
+classifiers: []
+routes: []

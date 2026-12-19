@@ -1,0 +1,13 @@
+# RORA verifier configuration (dimension 13).
+verifiers:
+  code:
+    mode: deterministic        # run tests / linters in sandbox
+    timeout_ms: 60000
+  json:
+    mode: deterministic        # schema validation via Zod
+  text:
+    mode: semantic_async       # LLM-as-judge, non-blocking
+    escalation: frontier-with-context
+  hitl_gate:
+    enabled: true
+    pause_on: [high_risk_tool_call, pii_exposure]

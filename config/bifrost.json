@@ -1,0 +1,8 @@
+{
+  "comment": "Stub MCP gateway config for maximhq/bifrost (profile: mcp). Replace with real tool policy.",
+  "tools": {
+    "allow": [],
+    "deny": ["shell", "browser"],
+    "filter_mode": "allowlist"
+  }
+}

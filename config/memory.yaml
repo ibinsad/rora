@@ -1,0 +1,12 @@
+# RORA memory layer configuration (dimension 6).
+memory:
+  obsidian:
+    vault_mount: /vault          # read-only
+    inbox_mount: /vault-inbox    # read-write
+  openviking:
+    url_env: OPENVIKING_URL
+    layers: [L0, L1, L2]
+  honcho:
+    url_env: HONCHO_URL
+  graphiti:
+    url_env: GRAPHITI_URL

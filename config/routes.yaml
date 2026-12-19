@@ -1,0 +1,11 @@
+# RORA routing configuration (dimension 1: auth, virtual keys, budgets).
+# Pre-alpha stub: single default route. Extended by radar/ canary rollouts.
+
+routes:
+  - id: default
+    match: { app_id: "*" }
+    target: local-default
+    budget:
+      max_cost_usd_per_day: 5.0
+      max_steps: 12
+      max_wall_time_ms: 120000

@@ -1,0 +1,22 @@
+{
+  "name": "rora",
+  "version": "0.1.0-pre-alpha",
+  "description": "RORA — Self-hosted AI Control Plane & Router of Routers (Pre-Alpha)",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "bun run src/server.ts",
+    "start": "bun run src/server.ts",
+    "worker": "bun run src/worker.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4.6.0",
+    "yaml": "^2.6.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.0",
+    "typescript": "^5.7.0"
+  }
+}

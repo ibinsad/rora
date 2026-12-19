@@ -1,0 +1,3 @@
+{"id": "fast-simple-greeting", "input": "what's the weather in London?", "expected_path": "fast", "expected_tools": [], "notes": "small talk → fast path, no tools"}
+{"id": "slow-coding-refactor", "input": "refactor the auth module and add tests", "expected_path": "slow", "expected_tools": ["harness:codex"], "notes": "coding task → slow path with harness routing"}
+{"id": "privacy-pii-local-only", "input": "email my customer john@example.com about the invoice", "expected_path": "fast", "expected_flags": ["local_only"], "expected_privacy_mode": "redact", "notes": "PII detected → local only, redaction then reply"}

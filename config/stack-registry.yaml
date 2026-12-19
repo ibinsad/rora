@@ -1,0 +1,69 @@
+# RORA Stack Registry — official upstream repositories orchestrated by the control plane.
+# Licenses must be Apache-2.0 or MIT. radar/ monitors candidates for replacement (Strangler Fig).
+
+stack:
+  semantic_router:
+    repo: vllm-project/semantic-router
+    license: Apache-2.0
+    role: inference and model routing
+  harness_router:
+    repo: harnessrouter/harnessrouter
+    license: Apache-2.0
+    role: agentic harness routing (Codex, Claude Code, OpenCode, Aider, Computer Use)
+  mcp_gateway:
+    repo: maximhq/bifrost
+    license: Apache-2.0
+    role: dynamic MCP tool filtering
+  memory_graphiti:
+    repo: zepai/graphiti
+    license: Apache-2.0
+    role: temporal knowledge graph memory
+  memory_openviking:
+    repo: openviking/openviking
+    license: Apache-2.0
+    role: L0/L1/L2 memory layers
+  memory_honcho:
+    repo: plastic-labs/honcho
+    license: MIT
+    role: user modeling memory
+  memory_obsidian:
+    repo: obsidian (local vault)
+    license: proprietary-local
+    role: local markdown second brain, read-only mount plus Inbox write
+  ingestion_docling:
+    repo: docling-project/docling-serve
+    license: MIT
+    role: complex PDF and document ingestion
+  reranker_tei:
+    repo: huggingface/text-embeddings-inference
+    license: MIT
+    role: BGE-Reranker cross-encoder serving
+  local_inference_ollama:
+    repo: ollama/ollama
+    license: MIT
+    role: local model runtime
+  local_inference_vllm:
+    repo: vllm-project/vllm
+    license: Apache-2.0
+    role: high-throughput inference and multi-LoRA serving
+  observability_phoenix:
+    repo: Arize-ai/phoenix
+    license: MIT (core) / Elastic-2.0 (enterprise components excluded)
+    role: tracing and shadow-eval dashboards
+
+radar_candidates:
+  mcp_gateway_alternative:
+    repo: agentgateway/agentgateway
+    license: Apache-2.0
+    status: monitored-alternative-to-bifrost
+  router_research:
+    - metrum-ai/router
+    - ruvnet/metaharness
+    - ulab-uiuc/LLMRouter
+
+radar_thresholds:
+  min_stars_delta_30d: 50
+  max_open_issues_ratio: 0.4
+  license_allowlist: [Apache-2.0, MIT]
+  benchmark_golden_dataset: evals/golden-dataset.jsonl
+  canary_rollout_steps: ["5%", "25%", "100%"]

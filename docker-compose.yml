@@ -1,0 +1,132 @@
+name: rora
+
+x-rora-base: &rora-base
+  build:
+    context: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+  networks:
+    - ai-net
+
+networks:
+  ai-net:
+    driver: bridge
+
+services:
+  # ── profile: core ────────────────────────────────────────────────
+  control-plane:
+    <<: *rora-base
+    profiles: ["core"]
+    ports:
+      - "4000:4000"
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["core"]
+    networks:
+      - ai-net
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["core"]
+    ports:
+      - "6006:6006"
+    environment:
+      - PHOENIX_HOST=0.0.0.0
+    networks:
+      - ai-net
+
+  # ── profile: routers ─────────────────────────────────────────────
+  semantic-router:
+    image: vllm/semantic-router:latest
+    profiles: ["routers"]
+    networks:
+      - ai-net
+
+  harness-router:
+    image: ghcr.io/harnessrouter/harnessrouter:latest
+    profiles: ["routers"]
+    env_file:
+      - path: .env
+        required: false
+    networks:
+      - ai-net
+
+  # ── profile: mcp ─────────────────────────────────────────────────
+  bifrost:
+    image: maximhq/bifrost:latest
+    profiles: ["mcp"]
+    env_file:
+      - path: .env
+        required: false
+    networks:
+      - ai-net
+
+  # ── profile: memory (optional self-hosted) ───────────────────────
+  openviking:
+    image: ghcr.io/openviking/openviking:latest
+    profiles: ["memory"]
+    env_file:
+      - path: .env
+        required: false
+    networks:
+      - ai-net
+
+  graphiti:
+    image: ghcr.io/zepai/graphiti:latest
+    profiles: ["memory"]
+    env_file:
+      - path: .env
+        required: false
+    networks:
+      - ai-net
+
+  # honcho:
+  #   image: plasticlabs/honcho:latest
+  #   profiles: ["memory"]
+  #   env_file:
+  #     - path: .env
+  #       required: false
+  #   networks:
+  #     - ai-net
+
+  # ── profile: rag ─────────────────────────────────────────────────
+  docling:
+    image: ghcr.io/docling-project/docling-serve:latest
+    profiles: ["rag"]
+    networks:
+      - ai-net
+
+  tei-reranker:
+    image: ghcr.io/huggingface/text-embeddings-inference:latest
+    profiles: ["rag"]
+    command: ["--model-id", "BAAI/bge-reranker-v2-m3"]
+    networks:
+      - ai-net
+
+  # ── profile: local ───────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local"]
+    networks:
+      - ai-net
+
+  vllm-lora:
+    image: vllm/vllm-openai:latest
+    profiles: ["local"]
+    command: ["--enable-lora", "--max-loras", "4"]
+    networks:
+      - ai-net
+
+  # ── profile: worker ──────────────────────────────────────────────
+  rora-worker:
+    <<: *rora-base
+    profiles: ["worker"]
+    command: ["bun", "run", "src/worker.ts"]
+    depends_on:
+      - redis
