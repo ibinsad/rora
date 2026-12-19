@@ -155,6 +155,7 @@ services:
     command: ["bun", "run", "src/worker.ts"]
     volumes:
       - ./.hrkey:/app/.hrkey:ro
+      - worker-data:/app/data
     depends_on:
       redis:
         condition: service_healthy
@@ -162,3 +163,4 @@ services:
 volumes:
   harnessrouter-data:
   bifrost-data:
+  worker-data:
