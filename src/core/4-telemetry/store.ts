@@ -14,7 +14,7 @@ export interface TraceRecord {
   id: number;
   ts: string;
   prompt_preview: string;
-  path: "fast" | "slow" | null;
+  path: "fast" | "medium" | "slow" | null;
   privacy: string;
   latency_ms: number;
   error: string | null;
@@ -24,6 +24,7 @@ export interface TraceRecord {
 export interface Aggregate {
   total: number;
   fast_count: number;
+  medium_count: number;
   slow_count: number;
   errors: number;
   avg_latency_ms: number;
@@ -37,7 +38,7 @@ let nextId = 1;
 
 export function recordTrace(
   prompt_preview: string,
-  path: "fast" | "slow" | null,
+  path: "fast" | "medium" | "slow" | null,
   privacy: string,
   latency_ms: number,
   error: string | null,
@@ -78,6 +79,7 @@ export function getAggregate(): Aggregate {
   return {
     total: traces.length,
     fast_count: ok.filter((t) => t.path === "fast").length,
+    medium_count: ok.filter((t) => t.path === "medium").length,
     slow_count: ok.filter((t) => t.path === "slow").length,
     errors: traces.length - ok.length,
     avg_latency_ms:

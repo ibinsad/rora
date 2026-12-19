@@ -45,7 +45,7 @@ app.post("/v1/plan", async (c) => {
     },
     {
       name: "path select",
-      detail: `${plan.path} (slow_triggers=${signals.code_command || signals.vault_command || signals.long_prompt || signals.attachment ? "yes" : "none"})`,
+      detail: `${plan.path} (heavy=${signals.code_command || signals.vault_command || signals.coding_intent ? "yes" : "no"}, prep=${signals.long_prompt || signals.attachment ? "yes" : "no"})`,
       status: "ok",
       ms: 0,
     },

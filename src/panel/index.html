@@ -38,6 +38,19 @@
   .badge { display: inline-block; padding: 0.25rem 0.5rem; border-radius: 3px; font-size: 0.75rem; font-weight: bold; }
   .badge.pass { background: var(--ok); color: #000; }
   .badge.fail { background: var(--fail); color: #fff; }
+  .path-badge { display: inline-block; padding: 0.2rem 0.6rem; border-radius: 12px; font-size: 0.8rem; font-weight: bold; text-transform: uppercase; }
+  .path-fast { background: var(--ok); color: #000; }
+  .path-medium { background: #f0a500; color: #000; }
+  .path-slow { background: var(--fail); color: #fff; }
+  .prompt-box { background: var(--panel); padding: 1.5rem; border-radius: 8px; margin-bottom: 2rem; border: 1px solid #333; }
+  .prompt-box textarea { width: 100%; min-height: 80px; background: var(--bg); color: var(--text); border: 1px solid #444; border-radius: 4px; padding: 0.75rem; font-family: monospace; resize: vertical; }
+  .prompt-box button { margin-top: 0.75rem; background: var(--accent); color: #fff; border: none; padding: 0.6rem 1.5rem; border-radius: 4px; cursor: pointer; font-weight: bold; }
+  .prompt-box button:hover { opacity: 0.85; }
+  .plan-result { margin-top: 1rem; background: var(--card); padding: 1rem; border-radius: 4px; font-family: monospace; font-size: 0.85rem; white-space: pre-wrap; }
+  .target-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; margin-top: 1rem; }
+  .target-item { background: var(--card); padding: 0.75rem; border-radius: 4px; text-align: center; }
+  .target-item .label { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 1px; }
+  .target-item .val { font-weight: bold; margin-top: 0.25rem; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
 </style>
@@ -69,6 +82,12 @@
 
   <!-- Traces -->
   <div id="traces" class="tab-content" style="display:none;">
+    <div class="prompt-box">
+      <h3 style="color:var(--accent);margin-bottom:0.5rem;">Send a prompt to the router</h3>
+      <textarea id="prompt-input" placeholder="e.g. /code refactor the auth module, or 'what's the weather in London?'"></textarea>
+      <button onclick="sendPrompt()">Run → see path</button>
+      <div id="plan-result" class="plan-result" style="display:none;"></div>
+    </div>
     <h2 style="margin-bottom:1rem;">Request Pipeline (n8n-style)</h2>
     <div class="trace-list" id="trace-list"></div>
     <div id="trace-detail" style="margin-top:2rem;"></div>
@@ -79,6 +98,7 @@
     <h2 style="margin-bottom:1rem;">Performance & Quality</h2>
     <div class="grid">
       <div class="card"><h3>Fast Path Count</h3><div class="value" id="metric-fast">—</div></div>
+      <div class="card"><h3>Medium Path Count</h3><div class="value" id="metric-medium">—</div></div>
       <div class="card"><h3>Slow Path Count</h3><div class="value" id="metric-slow">—</div></div>
       <div class="card"><h3>P95 Latency</h3><div class="value" id="metric-p95">—</div></div>
       <div class="card"><h3>Errors</h3><div class="value" id="metric-errors">—</div></div>
@@ -132,7 +152,7 @@ async function loadTraces() {
   const list = document.getElementById('trace-list');
   list.innerHTML = traces.map(t => `
     <div class="trace-item ${t.id === selectedTraceId ? 'selected' : ''}" onclick="selectTrace(${t.id})">
-      <strong>#${t.id}</strong> — ${t.prompt_preview} → <span style="color:${t.path==='fast'?'var(--ok)':'var(--accent)'}">${t.path}</span> / ${t.privacy} (${t.latency_ms}ms)
+      <strong>#${t.id}</strong> — ${t.prompt_preview} → <span class="path-badge path-${t.path}">${t.path}</span> / ${t.privacy} (${t.latency_ms}ms)
     </div>
   `).join('');
   
@@ -149,8 +169,40 @@ function selectTrace(id) {
   loadTraces();
 }
 
+async function sendPrompt() {
+  const input = document.getElementById('prompt-input');
+  const resultDiv = document.getElementById('plan-result');
+  const prompt = input.value.trim();
+  if (!prompt) return;
+  
+  resultDiv.style.display = 'block';
+  resultDiv.textContent = 'Running...';
+  
+  try {
+    const r = await fetch('/v1/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ControlPlane-Explain': 'true' },
+      body: JSON.stringify({ prompt })
+    });
+    const data = await r.json();
+    resultDiv.innerHTML = `
+      <div style="margin-bottom:0.5rem;"><span class="path-badge path-${data.plan.path}">${data.plan.path}</span> &nbsp; privacy: ${data.plan.privacy}</div>
+      <div class="target-grid">
+        <div class="target-item"><div class="label">Provider</div><div class="val">${data.plan.target.provider}</div></div>
+        <div class="target-item"><div class="label">Model</div><div class="val">${data.plan.target.model}</div></div>
+        <div class="target-item"><div class="label">Harness</div><div class="val">${data.plan.target.harness}</div></div>
+        <div class="target-item"><div class="label">Sandbox</div><div class="val">${data.plan.target.sandbox}</div></div>
+      </div>
+    `;
+    loadTraces(); // refresh trace list with new entry
+  } catch (e) {
+    resultDiv.textContent = 'Error: ' + e.message;
+  }
+}
+
 async function renderTraceDetail(trace) {
   const detail = document.getElementById('trace-detail');
+  const targetStep = trace.steps.find(s => s.name === 'route target');
   detail.innerHTML = `
     <h3>Trace #${trace.id}: ${trace.prompt_preview}</h3>
     <div class="pipeline">
@@ -159,12 +211,14 @@ async function renderTraceDetail(trace) {
         ${i < trace.steps.length - 1 ? '<span class="arrow">→</span>' : ''}
       `).join('')}
     </div>
+    ${targetStep ? `<div style="margin-top:1rem;color:var(--muted);font-size:0.85rem;">Target: ${targetStep.detail}</div>` : ''}
   `;
 }
 
 async function loadMetrics() {
   const data = await fetchJSON('/api/metrics');
   document.getElementById('metric-fast').textContent = data.aggregate.fast_count;
+  document.getElementById('metric-medium').textContent = data.aggregate.medium_count;
   document.getElementById('metric-slow').textContent = data.aggregate.slow_count;
   document.getElementById('metric-p95').textContent = data.aggregate.p95_latency_ms + 'ms';
   document.getElementById('metric-errors').textContent = data.aggregate.errors;

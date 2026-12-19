@@ -10,6 +10,7 @@ const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
 const PHONE_RE = /\+?\d{1,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/;
 const API_KEY_RE = /\b(sk|pk|api|key|tok)[-_]?[a-zA-Z0-9]{16,}\b/i;
 const SECRET_ASSIGNMENT_RE = /(password|secret|token|apikey|api_key)\s*[:=]\s*\S+/i;
+const CODING_INTENT_RE = /\b(refactor|implement|fix|debug|patch|add tests?|write tests?)\b/i;
 
 export interface L0Signals {
   pii_detected: boolean;
@@ -18,6 +19,7 @@ export interface L0Signals {
   vault_command: boolean;
   attachment: boolean;
   long_prompt: boolean;
+  coding_intent: boolean;
 }
 
 export function detectL0(prompt: string): L0Signals {
@@ -28,6 +30,7 @@ export function detectL0(prompt: string): L0Signals {
     vault_command: /(^|\s)@vault(\s|$)/i.test(prompt),
     attachment: /(^|\s)(attach|attachment|file:)/i.test(prompt),
     long_prompt: prompt.length > 4000,
+    coding_intent: CODING_INTENT_RE.test(prompt),
   };
 }
 
@@ -47,9 +50,14 @@ export function classifyL0(req: PlanRequest): ExecutionPlan {
   // Privacy dimension: explicit local_only flag wins; PII/secrets force local_only.
   const privacy = req.local_only || s.pii_detected || s.secrets_detected ? "local_only" : "passthrough";
 
-  // Path selection: coding/harness or long prompts go slow path; short simple ones fast.
-  const slow = s.code_command || s.vault_command || s.long_prompt || s.attachment;
-  const path: "fast" | "slow" = slow ? "slow" : "fast";
+  // Path selection (3 tiers):
+  // - slow: explicit /code or @vault commands, or coding intent (harness execution)
+  // - medium: long prompt or attachment (preprocessing/chunking, no harness)
+  // - fast: everything else
+  const heavy = s.code_command || s.vault_command || s.coding_intent;
+  const prep = !heavy && (s.long_prompt || s.attachment);
+  const path: "fast" | "medium" | "slow" = heavy ? "slow" : prep ? "medium" : "fast";
+  const slow = path === "slow";
 
   const plan: ExecutionPlan = {
     path,
@@ -68,7 +76,7 @@ export function classifyL0(req: PlanRequest): ExecutionPlan {
     mcp_tools: { allowed_tools: [], filter_mode: "allowlist" },
     topology: { mode: slow ? "pipeline" : "single_shot", reasoning_effort: "low", constrained_decoding: false },
     reasoning_budget: { max_tokens_out: 2048, budget_usd: 0.05 },
-    target: { provider: "local", model: "default", harness: s.code_command ? "codex" : "none", sandbox: "none" },
+    target: { provider: "local", model: "default", harness: s.code_command || s.coding_intent ? "codex" : "none", sandbox: "none" },
     sandbox: "none",
     verifier: { mode: slow ? "deterministic" : "none", escalation: "none", hitl_gate: false },
     timeout_budgets: { L0_ms: 1, L1_ms: 15, L2_ms: 400, fast_path_total_ms: 50, slow_path_total_ms: 800 },

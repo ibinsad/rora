@@ -70,7 +70,7 @@ export const KillSwitch = z.object({
 });
 
 export const ExecutionPlanSchema = z.object({
-  path: z.enum(["fast", "slow"]),
+  path: z.enum(["fast", "medium", "slow"]),
   privacy: PrivacyMode,
   modality: ModalityPlan,
   memory: MemoryPlan,
