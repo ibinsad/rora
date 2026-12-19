@@ -23,11 +23,17 @@ services:
     ports:
       - "4000:4000"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
     profiles: ["core"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     networks:
       - ai-net
 
@@ -151,7 +157,8 @@ services:
     profiles: ["worker"]
     command: ["bun", "run", "src/worker.ts"]
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
 volumes:
   harnessrouter-data:
