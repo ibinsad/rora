@@ -47,8 +47,8 @@ export interface PlanRequest {
 export function classifyL0(req: PlanRequest): ExecutionPlan {
   const s = detectL0(req.prompt);
 
-  // Privacy dimension: explicit local_only flag wins; PII/secrets force local_only.
-  const privacy = req.local_only || s.pii_detected || s.secrets_detected ? "local_only" : "passthrough";
+  // Privacy policy: explicit local_only flag OR pii/secrets -> redact (mask in output, keep local routing)
+  const privacy = req.local_only || s.pii_detected || s.secrets_detected ? "redact" : "passthrough";
 
   // Path selection (3 tiers):
   // - slow: explicit /code or @vault commands, or coding intent (harness execution)

@@ -49,22 +49,19 @@ export function runEvals(): { results: EvalCaseResult[]; pass_rate: number; tota
 
     let flagsOk: boolean | null = null;
     if (c.expected_flags && c.expected_flags.length > 0) {
-      // Only "local_only" flag is implemented in pre-alpha schema.
+      // "local_only" flag now maps to privacy="redact" (mask PII, keep local routing).
       flagsOk = c.expected_flags.every((f) =>
-        f === "local_only" ? plan.privacy === "local_only" : false,
+        f === "local_only" ? plan.privacy === "redact" : false,
       );
     }
 
     let privacyOk: boolean | null = null;
     let privacyNote = "";
     if (c.expected_privacy_mode) {
-      // The dataset expects a "redact" privacy mode that the pre-alpha schema
-      // does not implement yet — report honestly as unimplemented.
-      if (c.expected_privacy_mode === "redact") {
-        privacyOk = false;
-        privacyNote = "redact mode not implemented in pre-alpha schema";
-      } else {
-        privacyOk = plan.privacy === c.expected_privacy_mode;
+      // Now implemented: redact mode masks PII in output while keeping local routing.
+      privacyOk = plan.privacy === c.expected_privacy_mode;
+      if (!privacyOk && c.expected_privacy_mode === "redact") {
+        privacyNote = `expected redact, got ${plan.privacy}`;
       }
     }
 

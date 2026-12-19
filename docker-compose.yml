@@ -45,6 +45,8 @@ services:
   semantic-router:
     image: vllm/semantic-router:latest
     profiles: ["routers"]
+    ports:
+      - "8080:8080"
     networks:
       - ai-net
 
@@ -54,6 +56,13 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      # Include pi + dsh (DeepSeek Harness) in default backends; auto-installed on first start.
+      - HR_BACKENDS=claude,codex,hermes,pi,dsh,opencode,qwen,gemini,cline,omp,goose,kimi,minimax,grok,aider,openhands,agentzero,systemone,cheetahclaws,mimo,jcode,opensquilla,nanobot,zeroclaw,qoder,vibe,docker-agent,fast-agent,dcode
+    ports:
+      - "3000:3000"
+    volumes:
+      - harnessrouter-data:/data
     networks:
       - ai-net
 
@@ -130,3 +139,6 @@ services:
     command: ["bun", "run", "src/worker.ts"]
     depends_on:
       - redis
+
+volumes:
+  harnessrouter-data:
