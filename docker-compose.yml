@@ -45,8 +45,12 @@ services:
   semantic-router:
     image: vllm/semantic-router:latest
     profiles: ["routers"]
+    environment:
+      - ROUTER_CONFIG_PATH=/config/config.yaml
     ports:
       - "8080:8080"
+    volumes:
+      - ./config/semantic-router:/config:ro
     networks:
       - ai-net
 
@@ -73,6 +77,15 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8080
+      - LOG_LEVEL=info
+      - BIFROST_SETUP_TOKEN=${BIFROST_SETUP_TOKEN:-demo-setup-token}
+    ports:
+      - "8081:8080"
+    volumes:
+      - bifrost-data:/app/data
     networks:
       - ai-net
 
@@ -142,3 +155,4 @@ services:
 
 volumes:
   harnessrouter-data:
+  bifrost-data:

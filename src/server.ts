@@ -6,6 +6,8 @@ import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classif
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch } from "./core/3-router/lmstudio";
+import { executePlan } from "./core/5-executor/executor";
+import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 
 const app = new Hono();
 const STARTED_AT = Date.now();
@@ -126,6 +128,65 @@ app.get("/api/model-suggest", async (c) => {
   const models = await listModels();
   const plan = suggestSwitch(models, prompt);
   return c.json({ suggestion: plan, available: models.map((m) => m.id) });
+});
+
+// --- Real LLM execution with dynamic model switching ---
+
+app.post("/v1/execute", async (c) => {
+  const t0 = performance.now();
+  let body: PlanRequest;
+  try {
+    const raw = await c.req.json();
+    if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
+    body = raw as PlanRequest;
+  } catch {
+    return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
+  }
+
+  const plan = classifyL0(body);
+  const models = await listModels();
+  const modelIds = models.map((m) => m.id);
+  const result = await executePlan(plan, body.prompt, modelIds);
+  const latency = Math.round((performance.now() - t0) * 100) / 100;
+
+  // Record trace with actual execution details.
+  const steps: TraceStep[] = [
+    { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
+    { name: "L0 classify", detail: `path=${plan.path} privacy=${plan.privacy}`, status: "ok", ms: 0 },
+    { name: "model select", detail: `backend=${result.backend} model=${result.model_used}`, status: result.error ? "fail" : "ok", ms: 0 },
+    { name: "execute", detail: result.error ?? `response length=${result.text.length}`, status: result.error ? "fail" : "ok", ms: result.ms },
+  ];
+  recordTrace(body.prompt.slice(0, 80), plan.path, plan.privacy, latency, result.error ?? null, steps);
+
+  return c.json({ plan, execution: result, latency_ms: latency });
+});
+
+// --- LoRA auto-download scanner ---
+
+app.get("/api/loras/scan", async (c) => {
+  const localModels = await scanLocalModels();
+  // For each unique family keyword, search HF for adapters.
+  const families = new Set(localModels.map((m) => extractFamilyKeyword(m.id)));
+  const adapterCandidates: Record<string, unknown[]> = {};
+  for (const fam of families) {
+    const adapters = await findAdaptersForKeyword(fam);
+    if (adapters.length > 0) adapterCandidates[fam] = adapters;
+  }
+  return c.json({ local_models: localModels, adapter_candidates: adapterCandidates });
+});
+
+app.post("/api/loras/download", async (c) => {
+  let body: { repo_id?: string; url?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_body" }, 400);
+  }
+  if (!body.repo_id || !body.url) {
+    return c.json({ error: "missing_fields", detail: "repo_id and url required" }, 400);
+  }
+  const result = await downloadAdapter(body.repo_id, body.url);
+  return c.json(result);
 });
 
 // --- Panel UI ---
