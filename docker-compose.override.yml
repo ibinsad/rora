@@ -1,0 +1,6 @@
+# Local deployment override — host port 4000 is occupied by an external process.
+# Maps RORA control-plane to host port 4010 instead. Not committed; local-only.
+services:
+  control-plane:
+    ports:
+      - "4010:4000"

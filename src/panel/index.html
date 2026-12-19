@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RORA Control Plane</title>
+<style>
+  :root {
+    --bg: #1a1a2e; --panel: #16213e; --card: #0f3460; --accent: #e94560;
+    --text: #eee; --muted: #8899aa; --ok: #4ecca3; --fail: #e94560;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--bg); color: var(--text); }
+  header { background: var(--panel); padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid var(--accent); }
+  h1 { font-size: 1.5rem; }
+  .status-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--ok); display: inline-block; margin-right: 8px; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+  .tabs { display: flex; gap: 1rem; background: var(--panel); padding: 0.5rem 2rem; border-bottom: 1px solid #333; }
+  .tab { padding: 0.5rem 1rem; cursor: pointer; border-radius: 4px; transition: background 0.2s; }
+  .tab:hover, .tab.active { background: var(--card); }
+  .content { padding: 2rem; max-width: 1400px; margin: 0 auto; }
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .card { background: var(--panel); padding: 1.5rem; border-radius: 8px; border-left: 4px solid var(--accent); }
+  .card h3 { color: var(--accent); margin-bottom: 0.5rem; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 1px; }
+  .card .value { font-size: 2rem; font-weight: bold; }
+  .trace-list { display: flex; flex-direction: column; gap: 0.5rem; max-height: 600px; overflow-y: auto; }
+  .trace-item { background: var(--card); padding: 1rem; border-radius: 4px; cursor: pointer; transition: transform 0.1s; }
+  .trace-item:hover { transform: translateX(4px); }
+  .trace-item.selected { border-left: 3px solid var(--accent); }
+  .pipeline { display: flex; gap: 0.5rem; align-items: center; margin-top: 1rem; flex-wrap: wrap; }
+  .step { background: var(--panel); padding: 0.75rem 1rem; border-radius: 4px; font-size: 0.85rem; border: 1px solid #333; }
+  .step.ok { border-color: var(--ok); }
+  .step.fail { border-color: var(--fail); }
+  .arrow { color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  th, td { padding: 0.75rem; text-align: left; border-bottom: 1px solid #333; }
+  th { background: var(--card); color: var(--accent); font-weight: 600; text-transform: uppercase; font-size: 0.8rem; letter-spacing: 1px; }
+  .badge { display: inline-block; padding: 0.25rem 0.5rem; border-radius: 3px; font-size: 0.75rem; font-weight: bold; }
+  .badge.pass { background: var(--ok); color: #000; }
+  .badge.fail { background: var(--fail); color: #fff; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="status-dot"></span>RORA Control Plane</h1>
+  <div>v0.1.0-pre-alpha</div>
+</header>
+
+<div class="tabs">
+  <div class="tab active" data-tab="overview">Overview</div>
+  <div class="tab" data-tab="traces">Traces (n8n-style)</div>
+  <div class="tab" data-tab="metrics">Metrics</div>
+  <div class="tab" data-tab="evals">Evals</div>
+  <div class="tab" data-tab="upstream">Upstream GitHub</div>
+</div>
+
+<div class="content">
+  <!-- Overview -->
+  <div id="overview" class="tab-content">
+    <div class="grid">
+      <div class="card"><h3>Service Status</h3><div class="value" id="status-service">—</div></div>
+      <div class="card"><h3>Uptime</h3><div class="value" id="status-uptime">—</div></div>
+      <div class="card"><h3>Total Requests</h3><div class="value" id="metric-total">—</div></div>
+      <div class="card"><h3>Avg Latency</h3><div class="value" id="metric-latency">—</div></div>
+    </div>
+  </div>
+
+  <!-- Traces -->
+  <div id="traces" class="tab-content" style="display:none;">
+    <h2 style="margin-bottom:1rem;">Request Pipeline (n8n-style)</h2>
+    <div class="trace-list" id="trace-list"></div>
+    <div id="trace-detail" style="margin-top:2rem;"></div>
+  </div>
+
+  <!-- Metrics -->
+  <div id="metrics" class="tab-content" style="display:none;">
+    <h2 style="margin-bottom:1rem;">Performance & Quality</h2>
+    <div class="grid">
+      <div class="card"><h3>Fast Path Count</h3><div class="value" id="metric-fast">—</div></div>
+      <div class="card"><h3>Slow Path Count</h3><div class="value" id="metric-slow">—</div></div>
+      <div class="card"><h3>P95 Latency</h3><div class="value" id="metric-p95">—</div></div>
+      <div class="card"><h3>Errors</h3><div class="value" id="metric-errors">—</div></div>
+    </div>
+  </div>
+
+  <!-- Evals -->
+  <div id="evals" class="tab-content" style="display:none;">
+    <h2 style="margin-bottom:1rem;">Golden Dataset Eval Results</h2>
+    <div id="eval-summary"></div>
+    <table id="eval-table">
+      <thead><tr><th>ID</th><th>Input</th><th>Expected Path</th><th>Actual Path</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <!-- Upstream -->
+  <div id="upstream" class="tab-content" style="display:none;">
+    <h2 style="margin-bottom:1rem;">Upstream GitHub Projects</h2>
+    <div id="upstream-list"></div>
+  </div>
+</div>
+
+<script>
+let selectedTraceId = null;
+
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  return r.json();
+}
+
+function formatUptime(s) {
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm ' + (s%60) + 's';
+  const h = Math.floor(s/3600);
+  return h + 'h ' + Math.floor((s%3600)/60) + 'm';
+}
+
+async function loadOverview() {
+  const status = await fetchJSON('/api/status');
+  document.getElementById('status-service').textContent = status.service + ' ' + status.version;
+  document.getElementById('status-uptime').textContent = formatUptime(status.uptime_s);
+  
+  const metrics = await fetchJSON('/api/metrics');
+  document.getElementById('metric-total').textContent = metrics.aggregate.total;
+  document.getElementById('metric-latency').textContent = metrics.aggregate.avg_latency_ms + 'ms';
+}
+
+async function loadTraces() {
+  const traces = await fetchJSON('/api/traces?limit=20');
+  const list = document.getElementById('trace-list');
+  list.innerHTML = traces.map(t => `
+    <div class="trace-item ${t.id === selectedTraceId ? 'selected' : ''}" onclick="selectTrace(${t.id})">
+      <strong>#${t.id}</strong> — ${t.prompt_preview} → <span style="color:${t.path==='fast'?'var(--ok)':'var(--accent)'}">${t.path}</span> / ${t.privacy} (${t.latency_ms}ms)
+    </div>
+  `).join('');
+  
+  if (traces.length > 0 && !selectedTraceId) {
+    selectTrace(traces[0].id);
+  } else if (selectedTraceId) {
+    const trace = traces.find(t => t.id === selectedTraceId);
+    if (trace) renderTraceDetail(trace);
+  }
+}
+
+function selectTrace(id) {
+  selectedTraceId = id;
+  loadTraces();
+}
+
+async function renderTraceDetail(trace) {
+  const detail = document.getElementById('trace-detail');
+  detail.innerHTML = `
+    <h3>Trace #${trace.id}: ${trace.prompt_preview}</h3>
+    <div class="pipeline">
+      ${trace.steps.map((s, i) => `
+        <div class="step ${s.status}">${s.name}<br><small>${s.detail}</small></div>
+        ${i < trace.steps.length - 1 ? '<span class="arrow">→</span>' : ''}
+      `).join('')}
+    </div>
+  `;
+}
+
+async function loadMetrics() {
+  const data = await fetchJSON('/api/metrics');
+  document.getElementById('metric-fast').textContent = data.aggregate.fast_count;
+  document.getElementById('metric-slow').textContent = data.aggregate.slow_count;
+  document.getElementById('metric-p95').textContent = data.aggregate.p95_latency_ms + 'ms';
+  document.getElementById('metric-errors').textContent = data.aggregate.errors;
+}
+
+async function loadEvals() {
+  const data = await fetchJSON('/api/evals');
+  document.getElementById('eval-summary').innerHTML = `
+    <div class="card">
+      <h3>Pass Rate</h3>
+      <div class="value">${data.pass_rate}% (${data.results.filter(r=>r.pass).length}/${data.total})</div>
+    </div>
+  `;
+  const tbody = document.querySelector('#eval-table tbody');
+  tbody.innerHTML = data.results.map(r => `
+    <tr>
+      <td>${r.id}</td>
+      <td>${r.input_preview}</td>
+      <td>${r.expected_path}</td>
+      <td>${r.actual_path}</td>
+      <td><span class="badge ${r.pass ? 'pass' : 'fail'}">${r.pass ? 'PASS' : 'FAIL'}</span></td>
+    </tr>
+  `).join('');
+}
+
+async function loadUpstream() {
+  const data = await fetchJSON('/api/upstream');
+  const list = document.getElementById('upstream-list');
+  list.innerHTML = data.upstreams.map(u => `
+    <div class="card" style="margin-bottom:1rem;">
+      <h3><a href="${u.repo}" target="_blank">${u.name}</a></h3>
+      <p><strong>Role:</strong> ${u.role}</p>
+      <p><strong>Mechanism:</strong> ${u.mechanism}</p>
+      <p style="color:var(--muted);font-size:0.85rem;margin-top:0.5rem;">Source: ${u.source}</p>
+    </div>
+  `).join('');
+}
+
+// Tab switching
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
+    tab.classList.add('active');
+    document.getElementById(tab.dataset.tab).style.display = 'block';
+    
+    if (tab.dataset.tab === 'traces') loadTraces();
+    if (tab.dataset.tab === 'metrics') loadMetrics();
+    if (tab.dataset.tab === 'evals') loadEvals();
+    if (tab.dataset.tab === 'upstream') loadUpstream();
+  });
+});
+
+// Initial load + polling
+loadOverview();
+setInterval(loadOverview, 3000);
+</script>
+</body>
+</html>

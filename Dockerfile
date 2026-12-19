@@ -7,6 +7,7 @@ RUN bun install --frozen-lockfile || bun install
 
 COPY src/ src/
 COPY config/ config/
+COPY evals/ evals/
 
 EXPOSE 4000
 

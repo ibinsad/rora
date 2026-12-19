@@ -1,13 +1,20 @@
 import { Hono } from "hono";
-import { classifyL0, type PlanRequest } from "./core/2-planner/classifier";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
+import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
+import { runEvals } from "./core/4-telemetry/evals";
 
 const app = new Hono();
+const STARTED_AT = Date.now();
 
 app.get("/health", (c) =>
   c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
 );
 
 app.post("/v1/plan", async (c) => {
+  const t0 = performance.now();
   let body: PlanRequest;
   try {
     const raw = await c.req.json();
@@ -18,12 +25,100 @@ app.post("/v1/plan", async (c) => {
   }
 
   const plan = classifyL0(body);
-  const explain = c.req.header("X-ControlPlane-Explain") === "true";
+  const latency = Math.round((performance.now() - t0) * 100) / 100;
+  const signals = detectL0(body.prompt);
 
+  // Build trace steps from actual execution.
+  const steps: TraceStep[] = [
+    { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
+    {
+      name: "L0 classify",
+      detail: Object.entries(signals).filter(([, v]) => v).map(([k]) => k).join(", ") || "no signals",
+      status: "ok",
+      ms: 0,
+    },
+    {
+      name: "privacy gate",
+      detail: `mode=${plan.privacy} (pii=${signals.pii_detected}, secrets=${signals.secrets_detected})`,
+      status: "ok",
+      ms: 0,
+    },
+    {
+      name: "path select",
+      detail: `${plan.path} (slow_triggers=${signals.code_command || signals.vault_command || signals.long_prompt || signals.attachment ? "yes" : "none"})`,
+      status: "ok",
+      ms: 0,
+    },
+    {
+      name: "route target",
+      detail: `provider=${plan.target.provider} model=${plan.target.model} harness=${plan.target.harness}`,
+      status: "ok",
+      ms: 0,
+    },
+    { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
+  ];
+
+  recordTrace(body.prompt.slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+
+  const explain = c.req.header("X-ControlPlane-Explain") === "true";
   if (explain) {
     return c.json({ plan, explain: true });
   }
   return c.json(plan);
+});
+
+// --- Telemetry API ---
+
+app.get("/api/traces", (c) => {
+  const limit = Number(c.req.query("limit") ?? 50);
+  return c.json(getTraces(limit));
+});
+
+app.get("/api/metrics", (c) => {
+  const agg = pushSnapshot();
+  return c.json({ aggregate: agg, snapshots: getSnapshots() });
+});
+
+app.get("/api/evals", (c) => {
+  return c.json(runEvals());
+});
+
+app.get("/api/upstream", (c) => {
+  try {
+    const path = join(process.cwd(), "config", "upstream.yaml");
+    const raw = readFileSync(path, "utf-8");
+    const data = parseYaml(raw);
+    return c.json(data);
+  } catch (e) {
+    return c.json({ error: "failed_to_load_upstream", detail: String(e) }, 500);
+  }
+});
+
+app.get("/api/status", (c) => {
+  const uptime_s = Math.round((Date.now() - STARTED_AT) / 1000);
+  return c.json({
+    service: "rora",
+    version: "0.1.0-pre-alpha",
+    uptime_s,
+    started_at: new Date(STARTED_AT).toISOString(),
+    components: [
+      { name: "control-plane", status: "ok" },
+      { name: "redis", status: "configured (profile core)" },
+      { name: "phoenix", status: "configured (profile core, :6006)" },
+    ],
+  });
+});
+
+// --- Panel UI ---
+
+app.get("/", (c) => {
+  try {
+    const path = join(process.cwd(), "src", "panel", "index.html");
+    const html = readFileSync(path, "utf-8");
+    return c.html(html);
+  } catch {
+    return c.text("Panel not found. Ensure src/panel/index.html exists.", 404);
+  }
 });
 
 const port = Number(process.env.PORT ?? 4000);

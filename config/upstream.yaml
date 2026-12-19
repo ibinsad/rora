@@ -1,0 +1,88 @@
+# Upstream GitHub projects and mechanisms imported into RORA.
+# Every entry is derived from docker-compose.yml images or package.json deps;
+# repo URLs verified 2026-12-19 via web search (see "verified" field).
+upstreams:
+  - name: Hono
+    repo: https://github.com/honojs/hono
+    role: control-plane API framework
+    mechanism: "HTTP routing + middleware powering /v1/plan, /health and /api/* endpoints"
+    source: package.json dependency (hono ^4.6.0)
+    verified: true
+  - name: Zod
+    repo: https://github.com/colinhacks/zod
+    role: contract validation
+    mechanism: "ExecutionPlanSchema runtime validation of every routing plan"
+    source: package.json dependency (zod ^3.24.0)
+    verified: true
+  - name: Bun
+    repo: https://github.com/oven-sh/bun
+    role: TypeScript runtime
+    mechanism: "executes the control plane and runs tsc typecheck gate"
+    source: Dockerfile base image oven/bun:1
+    verified: true
+  - name: Redis
+    repo: https://github.com/redis/redis
+    role: shared state layer (core profile)
+    mechanism: "state for request coalescing and telemetry durability"
+    source: docker-compose.yml service redis (redis:7-alpine)
+    verified: true
+  - name: Arize Phoenix
+    repo: https://github.com/Arize-ai/phoenix
+    role: LLM observability UI
+    mechanism: "OpenTelemetry trace ingestion + prompt-level inspection on :6006"
+    source: docker-compose.yml service phoenix (arizephoenix/phoenix)
+    verified: true
+  - name: vLLM Semantic Router
+    repo: https://github.com/vllm-project/semantic-router
+    role: semantic model routing
+    mechanism: "programmable decision layer selecting models per call (routers profile)"
+    source: docker-compose.yml image vllm/semantic-router:latest
+    verified: true
+  - name: Bifrost
+    repo: https://github.com/maximhq/bifrost
+    role: AI gateway / LLM proxy
+    mechanism: "OpenAI-compatible multi-provider gateway with failover and semantic caching"
+    source: docker-compose.yml image maximhq/bifrost:latest
+    verified: true
+  - name: HarnessRouter
+    repo: https://github.com/HarnessRouter/harnessrouter
+    role: agent harness routing (slow path)
+    mechanism: "Unified Harness Protocol — runs Codex/Claude Code/Hermes as plug-in backends"
+    source: docker-compose.yml image ghcr.io/harnessrouter/harnessrouter:latest
+    verified: true
+  - name: Graphiti
+    repo: https://github.com/getzep/graphiti
+    role: temporal knowledge graph memory
+    mechanism: "time-bounded entity/relationship graphs for agent memory (memory profile)"
+    source: docker-compose.yml image ghcr.io/zepai/graphiti:latest
+    verified: true
+  - name: OpenViking
+    repo: https://github.com/volcengine/OpenViking
+    role: context/memory layer
+    mechanism: "agent context storage and retrieval service"
+    source: docker-compose.yml image ghcr.io/openviking/openviking:latest
+    verified: true
+  - name: Docling
+    repo: https://github.com/docling-project/docling-serve
+    role: document ingestion (attachments)
+    mechanism: "FastAPI document parsing service for docling_vision ingestion mode"
+    source: docker-compose.yml image ghcr.io/docling-project/docling-serve:latest
+    verified: true
+  - name: vLLM
+    repo: https://github.com/vllm-project/vllm
+    role: local inference engine (vllm-lora profile)
+    mechanism: "OpenAI-compatible serving with LoRA adapters"
+    source: docker-compose.yml image vllm/vllm-openai:latest
+    verified: true
+  - name: Ollama
+    repo: https://github.com/ollama/ollama
+    role: local model runtime (privacy=local_only)
+    mechanism: "local GGUF model serving for PII-forced routing"
+    source: docker-compose.yml service ollama
+    verified: true
+  - name: TEI Reranker
+    repo: https://github.com/huggingface/text-embeddings-inference
+    role: reranking service (rag profile)
+    mechanism: "HuggingFace embedding/rerank inference for retrieval pipelines"
+    source: docker-compose.yml image ghcr.io/huggingface/text-embeddings-inference:latest
+    verified: true
