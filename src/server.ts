@@ -1,9 +1,11 @@
 import { Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
+import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
@@ -11,10 +13,15 @@ import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
+import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/auth-budget";
+import { IdempotencyCache } from "./core/0-gateway/idempotency";
 import { ollamaEngine } from "./adapters/routers/ollama";
 import type { ChatEngine } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
 import { ObsidianMemoryProvider } from "./adapters/memory/obsidian";
+import { createAdminRoutes } from "./admin-api/routes";
+import { LocalDirectorSupervisor } from "./core/5-verification/director";
+import { FileHitlStore, type HitlSessionStore } from "./core/5-verification/hitl-store";
 
 const PlanRequestSchema = z.object({
   prompt: z.string().min(1),
@@ -42,11 +49,23 @@ export interface AppDeps {
   semanticRouter?: ChatEngine;
   obsidianVaultPath?: string;
   upstreamTimeoutMs?: number;
+  hitlStore?: HitlSessionStore;
+  director?: LocalDirectorSupervisor;
+  apps?: AppGrant[];
 }
 
 export function createApp(deps: AppDeps = {}): Hono {
   const app = new Hono();
   const breakers = new Map<string, CircuitBreaker>();
+
+  const director = deps.director ?? new LocalDirectorSupervisor((process.env.DIRECTOR_MODE ?? "learning") as DirectorMode);
+  if (!deps.director) director.loadLessons(process.env.DIRECTOR_LESSONS_PATH ?? join(process.cwd(), "config", "director-lessons.yaml"));
+  const store = deps.hitlStore ?? new FileHitlStore();
+  const apps = deps.apps ?? loadApps();
+  const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
+  const idem = new IdempotencyCache();
+
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })) }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
@@ -116,6 +135,20 @@ export function createApp(deps: AppDeps = {}): Hono {
       return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
     }
 
+    const auth = authBudget.validate(body.app_id, c.req.header("authorization"), c.req.header("x-rora-key"));
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    const budget = authBudget.budgetCheck(body.app_id);
+    if (!budget.ok) return c.json({ error: budget.error }, budget.status);
+
+    const idemKey = c.req.header("idempotency-key");
+    if (idemKey && !body.stream) {
+      const cached = idem.get(idemKey);
+      if (cached !== null) {
+        c.header("X-Rora-Idempotent-Replay", "true");
+        return c.json(cached);
+      }
+    }
+
     const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
     const plan = classifyL0({ prompt: lastUser?.content ?? "", app_id: body.app_id, local_only: body.local_only });
 
@@ -166,6 +199,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       const completion = await engine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
+      if (idemKey) idem.set(idemKey, completion);
       const explain = c.req.header("X-ControlPlane-Explain") === "true";
       if (explain) {
         c.header("X-Rora-Path", plan.path);
@@ -178,9 +212,10 @@ export function createApp(deps: AppDeps = {}): Hono {
       abort.dispose();
       breaker.recordFailure();
       const msg = String(e);
-      const status = aborted || msg.includes("timed out") ? 504 : msg.startsWith("upstream ") ? 503 : 502;
-      const code = status === 504 ? "upstream_timeout" : status === 503 ? "upstream_error" : "upstream_unavailable";
-      return c.json({ error: { message: msg, type: "upstream_error", code } }, status);
+      const upstreamMatch = msg.match(/upstream (\d{3})/);
+      const status = aborted || msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
+      const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
+      return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
     }
   });
 

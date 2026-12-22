@@ -15,6 +15,11 @@ import { listModels, selectExecutionModels } from "./core/3-router/lmstudio";
 import { classifyL0 } from "./core/2-planner/classifier";
 import { runEvals } from "./core/4-telemetry/evals";
 import { scanLocalModels, findAdaptersForKeyword, extractFamilyKeyword } from "./core/3-router/lora-scanner";
+import { LocalDirectorSupervisor, runDirectorSweepOnce } from "./core/5-verification/director";
+import { FileHitlStore } from "./core/5-verification/hitl-store";
+import type { DirectorMode } from "./core/contracts";
+
+export { runDirectorSweepOnce };
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 const connection = new Ioredis(REDIS_URL, { maxRetriesPerRequest: null });
@@ -120,16 +125,32 @@ worker.on("failed", (job, err) => console.error(`[worker] failed: ${job?.id}`, e
 
 console.log("[rora-worker] listening for jobs on queue 'rora-jobs'");
 
-const DIRECTOR_MODE = process.env.DIRECTOR_MODE ?? "learning";
+const DIRECTOR_MODE = (process.env.DIRECTOR_MODE ?? "learning") as DirectorMode;
 console.log(`[rora-worker] director sweep loop: mode=${DIRECTOR_MODE}`);
+
+const director = new LocalDirectorSupervisor(DIRECTOR_MODE);
+director.loadLessons(process.env.DIRECTOR_LESSONS_PATH ?? join(process.cwd(), "config", "director-lessons.yaml"));
+const hitlStore = new FileHitlStore();
+const sweepIntervalMs = Number(process.env.DIRECTOR_SWEEP_INTERVAL_MS ?? 30_000);
+const sweepTimer = setInterval(() => {
+  try {
+    const decisions = runDirectorSweepOnce({ store: hitlStore, director });
+    if (decisions.length > 0) console.log(`[director] sweep: ${decisions.length} decision(s)`, decisions);
+  } catch (e) {
+    console.error(`[director] sweep failed:`, e);
+  }
+}, sweepIntervalMs);
 
 // Heartbeat to keep container alive.
 const heartbeat = setInterval(() => {
   // No-op; real health checks land in a later phase.
 }, 60_000);
 
-process.on("SIGTERM", () => {
+function shutdown() {
   clearInterval(heartbeat);
+  clearInterval(sweepTimer);
   worker.close();
   process.exit(0);
-});
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

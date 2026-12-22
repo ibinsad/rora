@@ -1,0 +1,21 @@
+# RORA Director lessons (dimension 5: Auto-HITL Supervisor).
+# trigger format for sweepPending: "<risk_level>:<reason-token>".
+lessons:
+  - id: auto-approve-local-unit-tests
+    trigger: low:local_unit_tests
+    confidence: 0.95
+    reason: local unit tests are deterministic and safe to auto-approve
+    enabled: true
+    risk_level: low
+  - id: block-destructive-delete-main
+    trigger: high:destructive_delete_main
+    confidence: 0.99
+    reason: destructive deletes on main require human confirmation
+    enabled: true
+    risk_level: high
+  - id: confirm-expenses-over-threshold
+    trigger: medium:expense_over_threshold
+    confidence: 0.9
+    reason: expenses above threshold need explicit confirmation
+    enabled: true
+    risk_level: medium
