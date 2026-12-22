@@ -64,9 +64,9 @@ try {
   results.push(`admin ${admin.status}`);
   const tuning = await app.request("/admin/tuning", { headers: { "x-admin-token": ADMIN_TOKEN } });
   results.push(`tuning ${tuning.status}`);
-  const tuningPost = await app.request("/admin/tuning", { method: "POST", headers: { "x-admin-token": ADMIN_TOKEN }, body: JSON.stringify({ params: { temperature: 0.4 } }) });
+  const tuningPost = await app.request("/admin/tuning/challenger", { method: "POST", headers: { "x-admin-token": ADMIN_TOKEN }, body: JSON.stringify({ variantId: "smoke", temperature: 0.4 }) });
   results.push(`tuning_post ${tuningPost.status}`);
-  const rollback = await app.request("/admin/rollback", { method: "POST", headers: { "x-admin-token": ADMIN_TOKEN }, body: JSON.stringify({ reason: "smoke" }) });
+  const rollback = await app.request("/admin/tuning/rollback", { method: "POST", headers: { "x-admin-token": ADMIN_TOKEN }, body: JSON.stringify({ reason: "smoke" }) });
   results.push(`rollback ${rollback.status}`);
   const hitl = await app.request("/admin/hitl", { method: "POST", headers: { "x-admin-token": ADMIN_TOKEN }, body: JSON.stringify({ request_id: "smoke-1", prompt: "test", reason: "test", risk_level: "low" }) });
   const hitlBody = await hitl.json();

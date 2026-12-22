@@ -127,6 +127,21 @@ export function renderDashboardHtml(version: string): string {
   </section>
 
   <section class="card" style="margin-bottom:16px;">
+    <h2>LLM Param Tuning & LoRA Flywheel (/admin/tuning)</h2>
+    <div class="controls" style="margin-bottom:8px;">
+      <span class="muted" id="tuning-summary">-</span>
+      <span class="muted" id="flywheel-summary">-</span>
+    </div>
+    <div class="controls">
+      <input id="tune-temp" type="number" step="0.05" placeholder="Temp e.g. 0.15" />
+      <input id="tune-lora" type="text" placeholder="LoRA adapter name" />
+      <button id="btn-tune-propose">Propose Challenger</button>
+      <button id="btn-tune-eval">Evaluate</button>
+      <button id="btn-tune-rollback">Rollback</button>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:16px;">
     <h2>Director HITL Queue (/admin/hitl)</h2>
     <table>
       <thead><tr><th>ID</th><th>Status</th><th>Risk</th><th>Reason</th><th>Actions</th></tr></thead>
@@ -296,6 +311,21 @@ export function renderDashboardHtml(version: string): string {
 
   async function refreshAll() {
     try {
+      var tunRes = await fetch("/admin/tuning", { headers: authHeaders() });
+      if (tunRes.ok) {
+        var tunJson = await tunRes.json();
+        var champ = tunJson.state;
+        document.getElementById("tuning-summary").textContent = "Champion: " + champ.variantId + " temp=" + champ.params.temperature + " lora=" + (champ.params.lora_adapter || "none") + " samples=" + champ.samples;
+      }
+    } catch (e) {}
+    try {
+      var flyRes = await fetch("/admin/tuning/flywheel", { headers: authHeaders() });
+      if (flyRes.ok) {
+        var flyJson = await flyRes.json();
+        document.getElementById("flywheel-summary").textContent = "QLoRA: ready=" + flyJson.ready + " examples=" + flyJson.verifiedExamples + "/" + flyJson.minRequired + " quant=" + flyJson.hyperparams.quantization + " rank=" + flyJson.hyperparams.rank;
+      }
+    } catch (e) {}
+    try {
       var stRes = await fetch("/admin/status", { headers: authHeaders() });
       if (stRes.ok) {
         var st = await stRes.json();
@@ -439,6 +469,40 @@ export function renderDashboardHtml(version: string): string {
     }
   });
 
+  document.getElementById("btn-tune-propose").addEventListener("click", async function() {
+    try {
+      var body = { temperature: document.getElementById("tune-temp").value ? Number(document.getElementById("tune-temp").value) : undefined, lora_adapter: document.getElementById("tune-lora").value || undefined };
+      var res = await fetch("/admin/tuning/challenger", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+      var text = await res.text();
+      document.getElementById("pg-meta").textContent = "Tuning challenger HTTP " + res.status;
+      try { document.getElementById("pg-output").textContent = JSON.stringify(JSON.parse(text), null, 2); } catch (e) { document.getElementById("pg-output").textContent = text; }
+      refreshAll();
+    } catch (e) {
+      document.getElementById("pg-output").textContent = "Tuning challenger failed: " + String(e);
+    }
+  });
+  document.getElementById("btn-tune-eval").addEventListener("click", async function() {
+    try {
+      var res = await fetch("/admin/tuning/evaluate", { method: "POST", headers: authHeaders() });
+      var text = await res.text();
+      document.getElementById("pg-meta").textContent = "Tuning evaluate HTTP " + res.status;
+      try { document.getElementById("pg-output").textContent = JSON.stringify(JSON.parse(text), null, 2); } catch (e) { document.getElementById("pg-output").textContent = text; }
+      refreshAll();
+    } catch (e) {
+      document.getElementById("pg-output").textContent = "Tuning evaluate failed: " + String(e);
+    }
+  });
+  document.getElementById("btn-tune-rollback").addEventListener("click", async function() {
+    try {
+      var res = await fetch("/admin/tuning/rollback", { method: "POST", headers: authHeaders() });
+      var text = await res.text();
+      document.getElementById("pg-meta").textContent = "Tuning rollback HTTP " + res.status;
+      try { document.getElementById("pg-output").textContent = JSON.stringify(JSON.parse(text), null, 2); } catch (e) { document.getElementById("pg-output").textContent = text; }
+      refreshAll();
+    } catch (e) {
+      document.getElementById("pg-output").textContent = "Tuning rollback failed: " + String(e);
+    }
+  });
   document.getElementById("btn-radar").addEventListener("click", async function() {
     try {
       var res = await fetch("/admin/radar/audit", { headers: authHeaders() });

@@ -75,6 +75,7 @@ export interface AppDeps {
   fallbackEngine?: ChatEngine;
   snapshotsDir?: string;
   telemetry?: TelemetryExporter;
+  paramTuner?: ParamAutoTuner;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -100,6 +101,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   }
 
   async function runPipeline(input: { prompt: string; messages: { role: string; content: string }[]; model?: string; temperature?: number; max_tokens?: number; app_id?: string; local_only?: boolean }): Promise<Response> {
+    const runPipelineT0 = performance.now();
     const auth = authBudget.validate(input.app_id, undefined, undefined);
     if (!auth.ok) return new Response(JSON.stringify({ error: auth.error }), { status: auth.status, headers: { "content-type": "application/json" } });
     const budget = authBudget.budgetCheck(input.app_id);
@@ -166,6 +168,7 @@ export function createApp(deps: AppDeps = {}): Hono {
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
+      paramTuner.recordOutcome("champion", { verifierPassed: true, latencyMs: Math.round(performance.now() - runPipelineT0) });
       return new Response(JSON.stringify(final), { status: 200, headers: { "content-type": "application/json" } });
     } catch (e) {
       abort.dispose();
@@ -178,7 +181,9 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
   }
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner: ParamAutoTuner.loadState(join(process.cwd(), "config", "param-tuner.json"), { temperature: 0.5, top_p: 0.9, min_p: 0, repeat_penalty: 1.1, num_ctx: 4096, max_tokens: 2048, lora_adapter: null }) }));
+  const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(join(process.cwd(), "config", "param-tuner.json"), { temperature: 0.5, top_p: 0.9, min_p: 0, repeat_penalty: 1.1, num_ctx: 4096, max_tokens: 2048, lora_adapter: null });
+
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
@@ -381,11 +386,13 @@ export function createApp(deps: AppDeps = {}): Hono {
       if (!body.stream && lastUser && plan.privacy !== "redact") cache.set(prompt, final);
       if (idemKey) idem.set(idemKey, final);
       if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
+      paramTuner.recordOutcome("champion", { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
       const explain = c.req.header("X-ControlPlane-Explain") === "true";
       if (explain) {
         c.header("X-Rora-Path", plan.path);
         c.header("X-Rora-Privacy", plan.privacy);
         c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
+        c.header("X-Rora-Variant", paramTuner.getChampion().variantId);
       }
       return c.json(explain ? { ...final, rora_plan: plan } : final);
     } catch (e) {

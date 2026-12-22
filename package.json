@@ -17,7 +17,7 @@
     "eval:chaos": "bun run evals/chaos-resilience.ts",
     "eval:prompts": "bun run evals/prompt-regression.ts",
     "smoke:e2e": "bun run scripts/smoke-e2e.ts",
-    "verify:all": "bun run typecheck && bun test && bun run eval:routing && bun run eval:chaos && bun run eval:prompts && bun run smoke:e2e && bun run cli doctor"
+    "verify:all": "bun run typecheck && bun test && bun run eval:routing && bun run eval:chaos && bun run eval:prompts && bun run smoke:e2e && bun run src/cli/index.ts doctor"
   },
   "bin": { "rora": "src/cli/index.ts" },
   "dependencies": {

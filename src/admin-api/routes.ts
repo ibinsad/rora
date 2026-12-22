@@ -8,7 +8,7 @@ import { auditStackRegistry } from "../radar/auditor";
 import { ConfigSnapshotStore } from "../radar/rollback";
 import type { TelemetryExporter } from "../adapters/observability/otel";
 import { join } from "node:path";
-import { ParamAutoTuner, type InferenceParams } from "../evolution/param-tuner";
+import { ParamAutoTuner, buildQloraFlywheelPlan, type InferenceParams } from "../evolution/param-tuner";
 
 const CreateHitlSchema = z.object({
   request_id: z.string().min(1),
@@ -161,12 +161,35 @@ export function createAdminRoutes(deps: AdminDeps): Hono {
 
   app.get("/tuning", (c) => c.json({ state: deps.paramTuner?.getChampion() ?? { temperature: 0.5, top_p: 0.9, last_score: 0, history: [], updated_at: new Date().toISOString() } }));
 
-  app.post("/tuning", async (c) => {
+  app.post("/tuning/challenger", async (c) => {
     const body = await c.req.json();
-    const p = body.params as Partial<InferenceParams> | undefined;
-    if (!p) return c.json({ error: { message: "params_required", type: "invalid_request_error", code: "invalid_body" } }, 400);
-    const applied = deps.paramTuner ? deps.paramTuner.proposeChallenger(`manual-${Date.now()}`, p).params : p;
-    return c.json({ applied });
+    const variantId = body.variantId || "challenger-" + Date.now();
+    const patch = {} as Partial<InferenceParams>;
+    if (body.temperature !== undefined) patch.temperature = body.temperature;
+    if (body.top_p !== undefined) patch.top_p = body.top_p;
+    if (body.min_p !== undefined) patch.min_p = body.min_p;
+    if (body.repeat_penalty !== undefined) patch.repeat_penalty = body.repeat_penalty;
+    if (body.num_ctx !== undefined) patch.num_ctx = body.num_ctx;
+    if (body.max_tokens !== undefined) patch.max_tokens = body.max_tokens;
+    if (body.lora_adapter !== undefined) patch.lora_adapter = body.lora_adapter;
+    const challenger = deps.paramTuner ? deps.paramTuner.proposeChallenger(variantId, patch) : null;
+    return c.json({ ok: true, challenger });
+  });
+
+  app.post("/tuning/evaluate", async (c) => {
+    const body = await c.req.json();
+    const decision = deps.paramTuner ? deps.paramTuner.evaluateAndPromote() : { promoted: false, rolledBack: false, reason: "no tuner", championId: "", championScore: 0, challengerScore: null };
+    return c.json(decision);
+  });
+
+  app.post("/tuning/rollback", async (c) => {
+    const decision = deps.paramTuner ? deps.paramTuner.rollbackToPreviousChampion() : { promoted: false, rolledBack: false, reason: "no tuner", championId: "", championScore: 0, challengerScore: null };
+    return c.json(decision);
+  });
+
+  app.get("/tuning/flywheel", (c) => {
+    const plan = buildQloraFlywheelPlan({ datasetPath: process.env.RORA_FLYWHEEL_DATASET ?? "./data/flywheel-dataset.jsonl", baseModel: process.env.OLLAMA_MODEL ?? "qwen2.5:7b", outputDir: process.env.RORA_LORA_DIR ?? ".loras", vramGb: Number(process.env.RORA_VRAM_GB) || 16 });
+    return c.json(plan);
   });
 
   app.get("/snapshots/:id", (c) => {
