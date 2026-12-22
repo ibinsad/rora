@@ -53,12 +53,15 @@ services:
   semantic-router:
     image: ghcr.io/vllm-project/semantic-router/vllm-sr:latest
     profiles: ["routers"]
-    # The entrypoint only applies -gateway=standalone when $1 is a path or flag;
-    # with no args it execs the router in extproc mode, which rejects the
-    # canonical config (drain_timeout_seconds, per-listener model filters).
-    command: ["-gateway=standalone", "-listener-address=0.0.0.0"]
+    # Standalone mode serves the OpenAI-compatible API on the configured listener.
+    # A minimal config is mounted below to avoid the upstream image's bundled
+    # default config, whose systemone guard rule references a keyword ("prod_database")
+    # that does not exist in its own native-handwritten recipe (crashes at startup).
+    command: ["-gateway=standalone", "-listener-address=0.0.0.0", "-config=/app/config.yaml", "-enable-api=false"]
     ports:
       - "8080:8080"
+    volumes:
+      - ./config/semantic-router.yaml:/app/config.yaml:ro
     networks:
       - ai-net
 
@@ -94,6 +97,7 @@ services:
       - "8081:8080"
     volumes:
       - bifrost-data:/app/data
+      - ./config/bifrost.json:/app/data/config.json:ro
     networks:
       - ai-net
 

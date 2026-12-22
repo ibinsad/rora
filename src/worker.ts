@@ -11,6 +11,7 @@ import Ioredis from "ioredis";
 import { readFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { executePlan } from "./core/5-executor/executor";
+import { listModels, selectExecutionModels } from "./core/3-router/lmstudio";
 import { classifyL0 } from "./core/2-planner/classifier";
 import { runEvals } from "./core/4-telemetry/evals";
 import { scanLocalModels, findAdaptersForKeyword, extractFamilyKeyword } from "./core/3-router/lora-scanner";
@@ -47,7 +48,11 @@ async function handleEvolution(job: { name: string; data: Record<string, unknown
   } else if (job.name === "prompt-evolution") {
     // Use LLM to refine/improve system prompts based on feedback.
     const plan = classifyL0({ prompt: String(job.data.prompt ?? "") });
-    const result = await executePlan(plan, String(job.data.prompt ?? ""), []);
+    const models = selectExecutionModels(await listModels());
+    const result = await executePlan(plan, String(job.data.prompt ?? ""), models.map((m) => m.id));
+    if (result.error) {
+      throw new Error(`prompt evolution failed: ${result.error}`);
+    }
     console.log(`[evolution] prompt evolution via LLM: backend=${result.backend} len=${result.text.length}`);
   }
 }

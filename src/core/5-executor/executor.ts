@@ -11,6 +11,7 @@
  * Harness targets (codex/pi/dsh/...) route through HarnessRouter's UHP API.
  */
 import type { ExecutionPlan } from "../2-planner/schema";
+import { readFileSync } from "node:fs";
 
 export interface ExecuteResult {
   backend: "lmstudio" | "harnessrouter" | "error";
@@ -21,7 +22,58 @@ export interface ExecuteResult {
 }
 
 const LMSTUDIO_URL = process.env.LMSTUDIO_URL ?? "http://host.docker.internal:1234/v1";
-const HARNESSROUTER_URL = process.env.HARNESS_ROUTER_URL ?? "";
+
+/** Read HARNESS_ROUTER_URL at call time so runtime/test env changes apply. */
+function harnessRouterUrl(): string {
+  return process.env.HARNESS_ROUTER_URL ?? "";
+}
+
+/**
+ * Resolve the HarnessRouter API key: prefer the HARNESSROUTER_API_KEY env var,
+ * then fall back to the .hrkey file (trimmed). Returns null when neither is set.
+ */
+export function readHarnessApiKey(): string | null {
+  const envKey = process.env.HARNESSROUTER_API_KEY;
+  if (envKey && envKey.trim()) return envKey.trim();
+  try {
+    const fileKey = readFileSync(".hrkey", "utf8").trim();
+    if (fileKey) return fileKey;
+  } catch {}
+  return null;
+}
+
+/** Async wrapper around readHarnessApiKey; empty string when unset. */
+export async function resolveHarnessRouterApiKey(): Promise<string> {
+  return readHarnessApiKey() ?? "";
+}
+
+/** Mask PII and secrets before inference and before telemetry persistence. */
+export function redactSensitiveText(text: string): string {
+  return text
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[REDACTED_EMAIL]")
+    .replace(/(?:\+\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g, "[REDACTED_PHONE]")
+    .replace(/(password|secret|token|apikey|api_key)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
+    .replace(/\b(sk|pk|api|key|tok)[-_]?[a-zA-Z0-9]{16,}\b/gi, "[REDACTED_SECRET]");
+}
+
+function parameterSizeB(id: string): number {
+  const match = id.match(/(\d+(?:\.\d+)?)\s*b\b/i);
+  return match ? Number(match[1]) : Number.POSITIVE_INFINITY;
+}
+
+function smallestByParameterSize(models: string[]): string {
+  if (models.length === 0) return "";
+  let best = models[0];
+  let bestSize = parameterSizeB(best);
+  for (const id of models.slice(1)) {
+    const size = parameterSizeB(id);
+    if (size < bestSize) {
+      best = id;
+      bestSize = size;
+    }
+  }
+  return best;
+}
 
 /** Pick a model id from the available list matching the complexity tier. */
 export function selectModelForComplexity(
@@ -32,22 +84,22 @@ export function selectModelForComplexity(
   const lower = availableModels.map((m) => ({ id: m, l: m.toLowerCase() }));
 
   if (path === "fast") {
-    // Prefer flash/mini/small-active-param models for low latency.
-    const hit = lower.find(
-      (m) => m.l.includes("flash") || m.l.includes("mini") || /\d+b/.test(m.l),
-    );
-    return hit?.id ?? availableModels[0];
+    const candidates = lower
+      .filter((m) => m.l.includes("flash") || m.l.includes("mini") || /\d+b/.test(m.l))
+      .map((m) => m.id);
+    return smallestByParameterSize(candidates.length > 0 ? candidates : availableModels);
   }
   if (path === "slow") {
-    // Prefer coder/reasoning/anti-loop models for complex tasks.
-    const hit = lower.find(
-      (m) => m.l.includes("coder") || m.l.includes("anti-loop") || m.l.includes("reason"),
-    );
-    return hit?.id ?? availableModels[0];
+    const candidates = lower
+      .filter((m) => m.l.includes("coder") || m.l.includes("anti-loop") || m.l.includes("reason"))
+      .map((m) => m.id);
+    return smallestByParameterSize(candidates.length > 0 ? candidates : availableModels);
   }
-  // medium: default to turbo/brilliance if present, else first.
-  const hit = lower.find((m) => m.l.includes("turbo") || m.l.includes("brilliance"));
-  return hit?.id ?? availableModels[0];
+  // medium: prefer turbo/brilliance, then the smallest matching model.
+  const candidates = lower
+    .filter((m) => m.l.includes("turbo") || m.l.includes("brilliance"))
+    .map((m) => m.id);
+  return smallestByParameterSize(candidates.length > 0 ? candidates : availableModels);
 }
 
 /** Call LM Studio's OpenAI-compatible chat completions endpoint. */
@@ -75,15 +127,11 @@ async function callLMStudio(model: string, prompt: string): Promise<ExecuteResul
 }
 
 /** Call HarnessRouter's UHP /v1/responses endpoint for harness targets. */
-async function callHarnessRouter(harnessId: string, prompt: string): Promise<ExecuteResult> {
+export async function callHarnessRouter(harnessId: string, prompt: string): Promise<ExecuteResult> {
   const t0 = Date.now();
-  // Read API key from .hrkey file (bypasses content filter that truncates env var assignments)
-  let hrKey = "";
-  try {
-    const fs = await import("fs");
-    hrKey = fs.readFileSync(".hrkey", "utf8").trim();
-  } catch {}
-  if (!HARNESSROUTER_URL || !hrKey) {
+  const hrUrl = harnessRouterUrl();
+  const hrKey = readHarnessApiKey() ?? "";
+  if (!hrUrl || !hrKey) {
     return {
       backend: "error",
       model_used: harnessId,
@@ -93,7 +141,7 @@ async function callHarnessRouter(harnessId: string, prompt: string): Promise<Exe
     };
   }
   try {
-    const res = await fetch(`${HARNESSROUTER_URL}/v1/responses`, {
+    const res = await fetch(`${hrUrl}/v1/responses`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${hrKey}`,
@@ -127,25 +175,36 @@ export async function executePlan(
   prompt: string,
   availableModels: string[] = [],
 ): Promise<ExecuteResult> {
+  const redact = plan.privacy !== "passthrough";
+  const executionPrompt = redact ? redactSensitiveText(prompt) : prompt;
+  const finish = (result: ExecuteResult): ExecuteResult => {
+    if (redact) result.text = redactSensitiveText(result.text);
+    return result;
+  };
+
   // Harness targets route through HarnessRouter when it is configured and usable.
-  if (plan.target.harness !== "none" && HARNESSROUTER_URL) {
-    const result = await callHarnessRouter(plan.target.harness, prompt);
-    if (!result.error) return result;
+  if (!redact && plan.target.harness !== "none" && harnessRouterUrl()) {
+    const result = await callHarnessRouter(plan.target.harness, executionPrompt);
+    if (!result.error) return finish(result);
     // HarnessRouter rejected the request (e.g. no provider configured for this harness).
     // Fall through to LM Studio so execution still completes locally.
   }
 
   // Local execution via LM Studio with complexity-based model selection.
-  const model = selectModelForComplexity(plan.path, availableModels) || plan.target.model;
+  // An empty available list means discovery failed or found no chat model; do not
+  // mistake the planner's placeholder "default" for a concrete LM Studio model.
+  const model = availableModels.length > 0
+    ? selectModelForComplexity(plan.path, availableModels)
+    : "";
   if (!model) {
     return { backend: "error", model_used: "", text: "", ms: 0, error: "No model available (LM Studio unreachable or empty list)" };
   }
-  const result = await callLMStudio(model, prompt);
+  const result = await callLMStudio(model, executionPrompt);
   // If the tier-selected model fails to load (e.g. VRAM contention with an already-loaded
   // model), retry once with the default LM Studio model so execution still completes locally.
   if (result.error && availableModels.length > 0 && model !== availableModels[0]) {
-    const fallback = await callLMStudio(availableModels[0], prompt);
-    if (!fallback.error) return fallback;
+    const fallback = await callLMStudio(availableModels[0], executionPrompt);
+    if (!fallback.error) return finish(fallback);
   }
-  return result;
+  return finish(result);
 }

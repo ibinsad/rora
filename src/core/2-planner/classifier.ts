@@ -7,7 +7,7 @@ import { ExecutionPlanSchema, type ExecutionPlan } from "./schema";
  */
 
 const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-const PHONE_RE = /\+?\d{1,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/;
+const PHONE_RE = /(?:\+\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3}[-.\s]?\d{4}/;
 const API_KEY_RE = /\b(sk|pk|api|key|tok)[-_]?[a-zA-Z0-9]{16,}\b/i;
 const SECRET_ASSIGNMENT_RE = /(password|secret|token|apikey|api_key)\s*[:=]\s*\S+/i;
 const CODING_INTENT_RE = /\b(refactor|implement|fix|debug|patch|add tests?|write tests?)\b/i;

@@ -5,8 +5,8 @@ import { parse as parseYaml } from "yaml";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
-import { listModels, suggestSwitch } from "./core/3-router/lmstudio";
-import { executePlan } from "./core/5-executor/executor";
+import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
+import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 
 const app = new Hono();
@@ -61,7 +61,7 @@ app.post("/v1/plan", async (c) => {
     { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
   ];
 
-  recordTrace(body.prompt.slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+  recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
 
   const explain = c.req.header("X-ControlPlane-Explain") === "true";
   if (explain) {
@@ -101,12 +101,12 @@ app.get("/api/status", async (c) => {
   const uptime_s = Math.round((Date.now() - STARTED_AT) / 1000);
   
   // Probe non-core services dynamically.
-  const probes: Array<{ name: string; url?: string; env?: string }> = [
-    { name: "semantic-router", env: "SEMANTIC_ROUTER_URL" },
-    { name: "harness-router", env: "HARNESS_ROUTER_URL" },
-    { name: "bifrost", env: "BIFROST_URL" },
-    { name: "openviking", env: "OPENVIKING_URL" },
-    { name: "graphiti", env: "GRAPHITI_URL" },
+  const probes: Array<{ name: string; url?: string; env?: string; path: string }> = [
+    { name: "semantic-router", env: "SEMANTIC_ROUTER_URL", path: "/health" },
+    { name: "harness-router", env: "HARNESS_ROUTER_URL", path: "/api/harness" },
+    { name: "bifrost", env: "BIFROST_URL", path: "/health" },
+    { name: "openviking", env: "OPENVIKING_URL", path: "/health" },
+    { name: "graphiti", env: "GRAPHITI_URL", path: "/health" },
   ];
 
   const components: Array<{ name: string; status: string }> = [
@@ -124,9 +124,15 @@ app.get("/api/status", async (c) => {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 2000);
-      const r = await fetch(url.replace(/\/api\/harness$/, "/health"), { signal: controller.signal });
+      const healthUrl = new URL(probe.path, url).toString();
+      const r = await fetch(healthUrl, { signal: controller.signal, redirect: "manual" });
       clearTimeout(timeout);
-      components.push({ name: probe.name, status: r.ok ? "healthy" : `unreachable (${r.status})` });
+      const status = r.ok
+        ? "healthy"
+        : r.status === 401 || r.status === 403 || r.status === 307 || r.status === 308
+          ? `authentication required (${r.status})`
+          : `unreachable (${r.status})`;
+      components.push({ name: probe.name, status });
     } catch (e) {
       components.push({ name: probe.name, status: `error (${String(e).slice(0, 40)})` });
     }
@@ -173,7 +179,7 @@ app.post("/v1/execute", async (c) => {
   }
 
   const plan = classifyL0(body);
-  const models = await listModels();
+  const models = selectExecutionModels(await listModels());
   const modelIds = models.map((m) => m.id);
   const result = await executePlan(plan, body.prompt, modelIds);
   const latency = Math.round((performance.now() - t0) * 100) / 100;
@@ -185,7 +191,7 @@ app.post("/v1/execute", async (c) => {
     { name: "model select", detail: `backend=${result.backend} model=${result.model_used}`, status: result.error ? "fail" : "ok", ms: 0 },
     { name: "execute", detail: result.error ?? `response length=${result.text.length}`, status: result.error ? "fail" : "ok", ms: result.ms },
   ];
-  recordTrace(body.prompt.slice(0, 80), plan.path, plan.privacy, latency, result.error ?? null, steps);
+  recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, result.error ?? null, steps);
 
   return c.json({ plan, execution: result, latency_ms: latency });
 });
