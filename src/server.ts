@@ -30,6 +30,7 @@ import { createAdminRoutes } from "./admin-api/routes";
 import { LocalDirectorSupervisor } from "./core/5-verification/director";
 import { FileHitlStore, type HitlSessionStore } from "./core/5-verification/hitl-store";
 import { renderDashboardHtml } from "./panel/dashboard";
+import { ParamAutoTuner } from "./evolution/param-tuner";
 
 const PlanRequestSchema = z.object({
   prompt: z.string().min(1),
@@ -177,7 +178,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
   }
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry }));
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner: ParamAutoTuner.loadState(join(process.cwd(), "config", "param-tuner.json"), { temperature: 0.5, top_p: 0.9, min_p: 0, repeat_penalty: 1.1, num_ctx: 4096, max_tokens: 2048, lora_adapter: null }) }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })

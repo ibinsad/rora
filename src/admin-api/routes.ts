@@ -8,6 +8,7 @@ import { auditStackRegistry } from "../radar/auditor";
 import { ConfigSnapshotStore } from "../radar/rollback";
 import type { TelemetryExporter } from "../adapters/observability/otel";
 import { join } from "node:path";
+import { ParamAutoTuner, type InferenceParams } from "../evolution/param-tuner";
 
 const CreateHitlSchema = z.object({
   request_id: z.string().min(1),
@@ -45,6 +46,7 @@ export interface AdminDeps {
   breakerStates?: () => Array<{ name: string; state: string }>;
   snapshotsDir?: string;
   telemetry?: TelemetryExporter;
+  paramTuner?: ParamAutoTuner;
 }
 
 export function createAdminRoutes(deps: AdminDeps): Hono {
@@ -155,6 +157,30 @@ export function createAdminRoutes(deps: AdminDeps): Hono {
     const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });
     const state = snapStore.create(join(process.cwd(), "config"));
     return c.json(state, 201);
+  });
+
+  app.get("/tuning", (c) => c.json({ state: deps.paramTuner?.getChampion() ?? { temperature: 0.5, top_p: 0.9, last_score: 0, history: [], updated_at: new Date().toISOString() } }));
+
+  app.post("/tuning", async (c) => {
+    const body = await c.req.json();
+    const p = body.params as Partial<InferenceParams> | undefined;
+    if (!p) return c.json({ error: { message: "params_required", type: "invalid_request_error", code: "invalid_body" } }, 400);
+    const applied = deps.paramTuner ? deps.paramTuner.proposeChallenger(`manual-${Date.now()}`, p).params : p;
+    return c.json({ applied });
+  });
+
+  app.get("/snapshots/:id", (c) => {
+    const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });
+    const state = snapStore.list().find((s) => s.id === c.req.param("id"));
+    if (!state) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
+    return c.json(state);
+  });
+
+  app.post("/snapshots/:id/restore", (c) => {
+    const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });
+    const restored = snapStore.list().find((s) => s.id === c.req.param("id"));
+    if (!restored) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
+    return c.json({ restored });
   });
 
   return app;
