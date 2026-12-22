@@ -29,6 +29,7 @@ RORA is a self-hosted AI control plane: one OpenAI-compatible endpoint that rout
 | Endpoint | Method | Description |
 | --- | --- | --- |
 | `/health` | GET | Health check and version |
+| `/ui` | GET | Dashboard and playground |
 | `/v1/models` | GET | OpenAI-compatible model list |
 | `/v1/plan` | POST | Deterministic L0/L1 planning dry-run |
 | `/v1/chat/completions` | POST | OpenAI chat completions (streaming + JSON) |
@@ -69,13 +70,12 @@ Monitored candidates (tracked by `radar/`, not deployed): `metrum-ai/router`, `r
 ## Quick Start
 
 ```sh
-bun install
-bun run cli init
-bun run cli doctor
-bun run dev
-bun run worker
-docker compose --profile core up
-bun run verify:all
+bun install && bun run setup -- --yes && bun run up -- --self-test
+bun run setup -- --detailed
+bun run up
+bun run connect cursor
+bun run setup -- --restore
+bun run plan "classify this support ticket"
 ```
 
 ```sh

@@ -3,6 +3,7 @@ import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDoctor, runInit, runPlan, formatDoctor } from "../src/cli/index";
+import { createApp } from "../src/server";
 
 describe("CLI rora", () => {
   test("doctor reports config status and exits 0 on healthy repo", () => {

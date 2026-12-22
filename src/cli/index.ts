@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { classifyL0 } from "../core/2-planner/classifier";
 import { classifyL1 } from "../core/2-planner/l1-classifier";
+import { runSetup, restoreSetupBackup } from "./setup";
+import { runConnect } from "./connect";
+import { runUp } from "./up";
 
 interface DoctorReport {
   bun_version: string;
@@ -115,6 +118,52 @@ async function main(argv: string[]) {
     const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
     const res = runInit({ dir });
     console.log(JSON.stringify(res));
+  } else if (cmd === "setup") {
+    const dirIdx = argv.indexOf("--dir");
+    const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
+    const json = argv.includes("--json");
+    const detailed = argv.includes("--detailed");
+    const restore = argv.includes("--restore");
+    const yes = argv.includes("--yes");
+
+    if (restore) {
+      restoreSetupBackup(dir, json);
+      process.exit(0);
+    }
+    const result = await runSetup({ dir, yes, json, detailed });
+    if (!json) {
+      const report = runDoctor();
+      console.log(formatDoctor(report));
+    }
+    process.exit(result.ok ? 0 : 1);
+  } else if (cmd === "connect") {
+    const agent = argv[3];
+    if (!agent) {
+      console.error("usage: rora connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>]");
+      process.exit(1);
+    }
+    const json = argv.includes("--json");
+    const urlIdx = argv.indexOf("--url");
+    const baseUrl = urlIdx >= 0 ? argv[urlIdx + 1] : undefined;
+    const modelIdx = argv.indexOf("--model");
+    const model = modelIdx >= 0 ? argv[modelIdx + 1] : undefined;
+    const keyIdx = argv.indexOf("--key");
+    const apiKey = keyIdx >= 0 ? argv[keyIdx + 1] : undefined;
+
+    const result = await runConnect(agent, { json, baseUrl, model, apiKey });
+        process.exit(result instanceof Object && "supportedAgents" in result ? 1 : 0);
+  } else if (cmd === "up") {
+    const dirIdx = argv.indexOf("--dir");
+    const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
+    const docker = argv.includes("--docker");
+    const noWorker = argv.includes("--no-worker");
+    const open = argv.includes("--open");
+    const selfTest = argv.includes("--self-test");
+    const profileIdx = argv.indexOf("--profile");
+    const profiles = profileIdx >= 0 ? argv[profileIdx + 1]?.split(",").filter(Boolean) : undefined;
+
+    const result = await runUp({ dir, docker, profiles, noWorker, open, selfTest });
+        process.exit(0);
   } else if (cmd === "plan") {
     const prompt = argv.slice(3).join(" ");
     if (!prompt) {
@@ -124,7 +173,7 @@ async function main(argv: string[]) {
     const res = runPlan(prompt);
     console.log(JSON.stringify(res, null, 2));
   } else {
-    console.error("usage: rora doctor | init [--dir <path>] | plan \"<prompt>\"");
+    console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
     process.exit(1);
   }
 }

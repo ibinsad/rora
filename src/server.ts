@@ -29,6 +29,7 @@ import { TelemetryExporter, newSpan } from "./adapters/observability/otel";
 import { createAdminRoutes } from "./admin-api/routes";
 import { LocalDirectorSupervisor } from "./core/5-verification/director";
 import { FileHitlStore, type HitlSessionStore } from "./core/5-verification/hitl-store";
+import { renderDashboardHtml } from "./panel/dashboard";
 
 const PlanRequestSchema = z.object({
   prompt: z.string().min(1),
@@ -594,15 +595,19 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
   });
 
+  app.get("/ui", (c) => c.html(renderDashboardHtml(PACKAGE_VERSION)));
+
   return app;
 }
 
 const app = createApp();
+const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 4000);
 
 export default {
+  hostname: host,
   port,
   fetch: app.fetch,
 };
 
-console.log(`[rora] control-plane listening on :${port} (v0.1.0-pre-alpha)`);
+console.log(`[rora] control-plane listening on ${host}:${port} (v${PACKAGE_VERSION})`);

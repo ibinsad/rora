@@ -5,7 +5,10 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
-    "cli": "bun run src/cli/index.ts",
+    "setup": "bun run src/cli/index.ts setup",
+    "connect": "bun run src/cli/index.ts connect",
+    "up": "bun run src/cli/index.ts up",
+    "plan": "bun run src/cli/index.ts plan",
     "dev": "bun run src/server.ts",
     "start": "bun run src/server.ts",
     "worker": "bun run src/worker.ts",
