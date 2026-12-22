@@ -1,6 +1,6 @@
 {
   "name": "rora",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Self-hosted OpenAI-compatible AI gateway for local and cloud LLMs.",
   "type": "module",
   "license": "Apache-2.0",

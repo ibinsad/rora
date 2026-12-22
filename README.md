@@ -6,7 +6,7 @@ RORA gives you one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1` in f
 
 > **Why "RORA"?** Router of Routers Architecture: it coordinates multiple routers, local runners and cloud models behind a single interface, picking the fastest, cheapest or most private path per request.
 
-**Status:** v0.2.0 — Bun + TypeScript, 143 tests verified.
+**Status:** v0.2.1 — Bun + TypeScript, 143 tests verified.
 
 ## Quick Start (30 seconds)
 
