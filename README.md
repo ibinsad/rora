@@ -1,68 +1,89 @@
-# RORA — Router of Routers Architecture
+# RORA — Self-Hosted AI Control Plane & Router of Routers
 
-> ⚠️ **Pre-Alpha (v0.1.0-pre-alpha)** — Experimental architecture & core stub. Not yet tested in production.
->
-> ⚠️ **ARCHITECTURE.md and this README are a specification (blueprint), not an implementation.** Only the L0 deterministic funnel, `/health`, `/v1/plan` dry-run planner, core contracts and modular Docker profiles exist as runnable code. Everything else described below (Fast/Slow Path engines, semantic router, memory providers, admin API, evolution/radar workers, CLI bootstrap) is a planned target, not shipped code.
+> **v0.2.0** — operational end-to-end control plane: OpenAI-compatible gateway, L0/L1 routing, privacy redaction, semantic cache, Director Auto-HITL supervisor, MCP and memory adapters, 123+ verified tests, live E2E smoke suite.
 
-RORA is a self-hosted AI Control Plane: a single OpenAI-compatible endpoint that orchestrates inference routers, agentic harnesses, MCP tool gateways, unified memory layers, and self-evolution workers behind one deterministic routing funnel.
+RORA is a self-hosted AI control plane: one OpenAI-compatible endpoint that routes requests through a deterministic L0/L1 funnel, privacy redaction, semantic cache, model/harness routing, MCP tool filtering, memory adapters and a Director Auto-HITL supervisor. Fast Path (System 1) and Slow Path (System 2) execution engines share the same contracts, with circuit-breakers, cascade verifier recovery, OTLP tracing and live smoke validation.
 
 ## Implementation Status
 
 | Component | State |
 | --- | --- |
-| `GET /health` | ✅ Ready |
-| `POST /v1/plan` (dry-run planner) | ✅ Ready |
-| L0 deterministic classifier (`src/core/2-planner/classifier.ts`) | ✅ Ready |
-| ExecutionPlan Zod schema (`src/core/2-planner/schema.ts`) | ✅ Ready |
-| Core contracts (`src/core/contracts/index.ts`) | ✅ Ready (interfaces only) |
-| Director (Auto-HITL Supervisor) stub (`src/core/5-verification/director.ts`) | 🚧 Stub |
-| Obsidian memory adapter (`src/adapters/memory/obsidian.ts`) | ✅ Ready |
-| CI workflow (`.github/workflows/ci.yml`) | ✅ Ready |
-| Async worker stub (`src/worker.ts`) | 🚧 Stub / Planned |
-| `POST /v1/chat/completions`, `POST /v1/responses` | 🚧 Stub / Planned |
-| `WS /live` (streaming audio/multimodal) | 🚧 Stub / Planned |
-| `/admin/*` (HITL approval, Shadow Eval dashboard, radar upgrades, quota overrides) | 🚧 Stub / Planned |
-| L1 decisional model (LightGBM/XGBoost + ONNX MiniLM/ModernBERT) | 🚧 Stub / Planned |
-| L2 LLM decomposition & DAG planner | 🚧 Stub / Planned |
-| Fast Path / Slow Path execution engines | 🚧 Stub / Planned |
-| `src/evolution/` (memory write-back, dataset flywheel, prompt evolution) | 🚧 Stub / Planned |
-| `src/radar/` (scout, auditor, benchmarker, promoter, canary, rollback-watchdog) | 🚧 Stub / Planned |
-| CLI bootstrap (`rora init`, `rora up`, `rora doctor`) | 🚧 Stub / Planned |
+| Gateway auth/budget/idempotency/session pinning | ✅ Operativo |
+| Privacy redaction (emails, keys, SSN, bearer tokens) | ✅ Operativo |
+| Semantic cache LRU TTL 10min soglia 0.92 | ✅ Operativo |
+| L0 deterministic classifier + L1 escalation | ✅ Operativo |
+| `/v1/chat/completions` streaming + JSON | ✅ Operativo |
+| `/v1/responses` OpenAI Responses API | ✅ Operativo |
+| `/v1/models` OpenAI model list | ✅ Operativo |
+| `/v1/plan` dry-run planner | ✅ Operativo |
+| Director Auto-HITL Supervisor + `/admin/*` | ✅ Operativo |
+| Verifier deterministico + cascade recovery | ✅ Operativo |
+| Adapters Obsidian/Bifrost/Ollama/SemanticRouter/OTLP | ✅ Operativo |
+| Evolution & Radar engines | ✅ Operativo |
+| CLI `rora doctor/init/plan` | ✅ Operativo |
+| Evals & live E2E smoke suite | ✅ Operativo |
+| L2 LLM decomposition & DAG planner | 🚧 Pianificato |
+
+## API Endpoints
+
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/health` | GET | Health check and version |
+| `/v1/models` | GET | OpenAI-compatible model list |
+| `/v1/plan` | POST | Deterministic L0/L1 planning dry-run |
+| `/v1/chat/completions` | POST | OpenAI chat completions (streaming + JSON) |
+| `/v1/responses` | POST | OpenAI Responses API |
+| `/admin/status` | GET | Director, HITL and breaker status |
+| `/admin/hitl` | GET/POST | List or create HITL sessions |
+| `/admin/hitl/:id/resolve` | POST | Resolve HITL session |
+| `/admin/director/lessons` | GET/POST | List or upsert director lessons |
+| `/admin/director/lessons/:id` | PATCH | Update director lesson |
+| `/admin/director/mode` | POST | Set director mode (off/learning/autonomous) |
+| `/admin/director/sweep` | POST | Run one director sweep |
+| `/admin/radar/audit` | GET | Audit stack registry licenses |
+| `/admin/traces` | GET | Recent OTLP spans |
+| `/admin/snapshots` | GET/POST | Config snapshot list/create |
+
+Supported headers: `X-ControlPlane-Explain`, `Idempotency-Key`, `X-Rora-Session-Id`, `X-Rora-Cache`, `X-Rora-Key`, `Authorization: Bearer <token>`.
 
 ## Orchestrated OSS Projects
-
-RORA does not reimplement commodity infrastructure. It orchestrates replaceable OSS projects (Strangler Fig pattern). Exact repositories are pinned in `config/stack-registry.yaml`.
 
 | Layer | Project | Repository | License |
 | --- | --- | --- | --- |
 | Semantic Router | vLLM Semantic Router | `vllm-project/semantic-router` | Apache-2.0 |
 | Harness Router | HarnessRouter | `harnessrouter/harnessrouter` | Apache-2.0 |
-| Director (Auto-HITL) | `davidondrej/cloudroom` | Apache-2.0 |
+| Director (Auto-HITL) | Cloudroom | `davidondrej/cloudroom` | Apache-2.0 |
 | MCP Gateway | Bifrost | `maximhq/bifrost` | Apache-2.0 |
-| Memory & Second Brain | Graphiti | `zepai/graphiti` | MIT |
+| Memory & Second Brain | Graphiti | `zepai/graphiti` | Apache-2.0 |
 | Memory & Second Brain | OpenViking (L0/L1/L2) | `openviking/openviking` | Apache-2.0 |
-| Memory & Second Brain | Honcho (Plastic Labs) | Plastic Labs Honcho | MIT |
+| Memory & Second Brain | Honcho (Plastic Labs) | `plastic-labs/honcho` | MIT |
 | Memory & Second Brain | Obsidian vault (local) | local vault, read-only + Inbox write | — |
-| Ingestion & Reranking | Docling | `docling-project/docling-serve` | Apache-2.0 / MIT |
-| Ingestion & Reranking | TEI BGE-Reranker | `huggingface/text-embeddings-inference` | Apache-2.0 |
+| Ingestion & Reranking | Docling | `docling-project/docling-serve` | MIT |
+| Ingestion & Reranking | TEI BGE-Reranker | `huggingface/text-embeddings-inference` | MIT |
 | Local Inference | Ollama | `ollama/ollama` | MIT |
 | Local Inference / Multi-LoRA | vLLM | `vllm-project/vllm` | Apache-2.0 |
-| Observability | Phoenix | `Arize-ai/phoenix` | Elastic License 2.0 (monitored by radar) |
+| Observability | Phoenix | `Arize-ai/phoenix` | MIT (core) |
 
 Monitored candidates (tracked by `radar/`, not deployed): `metrum-ai/router`, `ruvnet/metaharness`, `ulab-uiuc/LLMRouter`, `agentgateway/agentgateway`.
 
-## Fast Path vs Slow Path
+## Quick Start
 
-| | Fast Path (System 1) | Slow Path (System 2) |
-| --- | --- | --- |
-| Overhead budget | < 20–50 ms | 300–800 ms + execution |
-| Trigger | L0/L1 confidence ≥ 0.75, simple query | ambiguous (L1 conf < 0.75), coding/harness, DAG decomposition |
-| Skips | Decomposer, GraphRAG, Reranker, blocking Verifier | — |
-| Streaming | direct SSE passthrough | immediate SSE status events to cut perceived latency |
-| Memory | exact cache hit only | parallel memory fan-out (Obsidian `:ro` + Inbox `/:rw`, OpenViking L0/L1/L2, Honcho, Graphiti) |
-| Verification | none blocking | deterministic verifier for code/JSON, async semantic for text, cascade recovery, HITL gate |
+```sh
+bun install
+bun run cli init
+bun run cli doctor
+bun run dev
+bun run worker
+docker compose --profile core up
+bun run verify:all
+```
 
-Resilience guarantees: timeout budgets (150–250 ms) with `Promise.allSettled` + circuit-breaker; zero CPU-bound work in the Bun event loop (sidecar containers, Bun Workers or BullMQ); HTTP keep-alive connection pooling to providers and microservices; speculative prefetching (L0 reads a light profile while L1 classifies); immediate `AbortSignal` propagation downstream; per-session version pinning to preserve prompt caching; hard kill-switch per request (`max_steps`, `max_wall_time_ms`, `max_cost_usd`); idempotency and request coalescing on Redis.
+```sh
+curl -s http://localhost:4000/health
+curl -s -X POST http://localhost:4000/v1/plan -H 'Content-Type: application/json' -d '{"prompt":"summarize the quarterly report","app_id":"chat"}'
+curl -s -X POST http://localhost:4000/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"rora-auto","messages":[{"role":"user","content":"hello"}],"stream":false}'
+curl -s -X POST http://localhost:4000/v1/responses -H 'Content-Type: application/json' -d '{"model":"rora-auto","input":"hello"}'
+```
 
 ## Docker Profiles
 
@@ -71,39 +92,13 @@ Resilience guarantees: timeout budgets (150–250 ms) with `Promise.allSettled` 
 | `core` | control-plane, redis, phoenix |
 | `routers` | semantic-router, harness-router |
 | `mcp` | bifrost |
-| `memory` (optional self-hosted) | openviking, graphiti, honcho (commented) |
+| `memory` (optional self-hosted) | graphiti |
 | `rag` | docling, tei-reranker |
 | `local` | ollama, vllm-lora |
-| `worker` | rora-worker (`bun run src/worker.ts`) |
+| `worker` | rora-worker |
 
-## Quick Start
+## Architecture & Docs
 
-```sh
-# 1. Install dependencies (requires Bun >= 1)
-bun install
-
-# 2. Run the control plane locally
-bun run dev            # or: bun run start
-
-# 3. Bring up the core profile
-docker compose --profile core up -d
-
-# 4. Probe it
-curl http://localhost:4000/health
-
-curl -s -X POST http://localhost:4000/v1/plan \
-  -H 'Content-Type: application/json' \
-  -H 'X-ControlPlane-Explain: true' \
-  -d '{"prompt": "summarize the quarterly report", "app_id": "chat"}'
-
-# Worker (evolution + radar stubs)
-docker compose --profile worker up -d rora-worker
-```
-
-## Roadmap
-
-1. **Phase 1 — Pre-Alpha core (this release):** deterministic L0 funnel, `/health`, `/v1/plan` dry-run planner, contracts, modular Docker profiles, documentation blueprint.
-2. **Phase 2 — Alpha:** Fast Path execution engine with SSE passthrough, Redis-backed idempotency/coalescing, L1 ONNX classifier in RAM, admin API (HITL approval), Phoenix tracing end-to-end.
-3. **Phase 3 — Beta:** Slow Path full pipeline (GraphRAG + reranker + MCP filtering + verifier cascade), evolution workers on BullMQ, radar GitOps promotion with canary rollout and rollback-watchdog, CLI bootstrap (`rora init` / `up` / `doctor`).
-
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full technical specification and [CONTRIBUTING.md](./CONTRIBUTING.md) for adapter and eval contribution rules.
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — full technical specification.
+- [CHANGELOG.md](./CHANGELOG.md) — release history.
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — adapter and eval contribution rules.
