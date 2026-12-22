@@ -4,6 +4,9 @@ import type { DirectorMode } from "../core/contracts";
 import type { LocalDirectorSupervisor } from "../core/5-verification/director";
 import { runDirectorSweepOnce } from "../core/5-verification/director";
 import type { HitlSessionStore, HitlStatus } from "../core/5-verification/hitl-store";
+import { auditStackRegistry } from "../radar/auditor";
+import { ConfigSnapshotStore } from "../radar/rollback";
+import { join } from "node:path";
 
 const CreateHitlSchema = z.object({
   request_id: z.string().min(1),
@@ -39,6 +42,7 @@ export interface AdminDeps {
   director: LocalDirectorSupervisor;
   store: HitlSessionStore;
   breakerStates?: () => Array<{ name: string; state: string }>;
+  snapshotsDir?: string;
 }
 
 export function createAdminRoutes(deps: AdminDeps): Hono {
@@ -131,6 +135,19 @@ export function createAdminRoutes(deps: AdminDeps): Hono {
   app.post("/director/sweep", (c) => {
     const decisions = runDirectorSweepOnce({ store: deps.store, director: deps.director });
     return c.json({ decisions });
+  });
+
+  app.get("/radar/audit", (c) => c.json(auditStackRegistry()));
+
+  app.get("/snapshots", (c) => {
+    const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });
+    return c.json({ snapshots: snapStore.list() });
+  });
+
+  app.post("/snapshots", (c) => {
+    const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });
+    const state = snapStore.create(join(process.cwd(), "config"));
+    return c.json(state, 201);
   });
 
   return app;

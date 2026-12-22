@@ -15,6 +15,11 @@ import { redactSensitiveData } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
 import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/auth-budget";
 import { IdempotencyCache } from "./core/0-gateway/idempotency";
+import { SessionPinStore } from "./core/0-gateway/session-pin";
+import { SemanticCache } from "./core/1-ingress/semantic-cache";
+import { BifrostAdapter } from "./adapters/tools/bifrost";
+import { executeWithCascade, verifyResponse } from "./core/5-verification/verifier";
+import { classifyL1 } from "./core/2-planner/l1-classifier";
 import { ollamaEngine } from "./adapters/routers/ollama";
 import type { ChatEngine } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
@@ -52,6 +57,9 @@ export interface AppDeps {
   hitlStore?: HitlSessionStore;
   director?: LocalDirectorSupervisor;
   apps?: AppGrant[];
+  bifrost?: BifrostAdapter;
+  fallbackEngine?: ChatEngine;
+  snapshotsDir?: string;
 }
 
 export function createApp(deps: AppDeps = {}): Hono {
@@ -64,8 +72,10 @@ export function createApp(deps: AppDeps = {}): Hono {
   const apps = deps.apps ?? loadApps();
   const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
   const idem = new IdempotencyCache();
+  const cache = new SemanticCache();
+  const sessionPins = new SessionPinStore();
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })) }));
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
@@ -150,7 +160,37 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
 
     const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
-    const plan = classifyL0({ prompt: lastUser?.content ?? "", app_id: body.app_id, local_only: body.local_only });
+    const prompt = lastUser?.content ?? "";
+    let plan = classifyL0({ prompt, app_id: body.app_id, local_only: body.local_only });
+    const l1 = classifyL1(plan, prompt, body.messages.length);
+    if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
+
+    // Session pinning (X-Rora-Session-Id): preserve model/target/promptVersion across turns.
+    const sessionId = c.req.header("x-rora-session-id");
+    if (sessionId) {
+      const pinned = sessionPins.get(sessionId);
+      if (pinned) {
+        plan = { ...plan, target: { ...plan.target, model: pinned.model } };
+        c.header("X-Rora-Session-Pin", `${pinned.model}|${pinned.target}|${pinned.promptVersion}`);
+      } else {
+        sessionPins.set(sessionId, { model: plan.target.model, target: `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`, promptVersion: "v1" });
+        c.header("X-Rora-Session-Pin", "created");
+      }
+    }
+
+    // Semantic cache lookup (non-stream, not redacted).
+    let cacheHit = false;
+    if (!body.stream && plan.privacy !== "redact" && lastUser) {
+      const hit = cache.get(prompt);
+      if (hit.hit) {
+        c.header("X-Rora-Cache", "HIT");
+        if (idemKey) idem.set(idemKey, hit.value);
+        return c.json(hit.value);
+      }
+      cacheHit = false;
+    } else if (!body.stream) {
+      c.header("X-Rora-Cache", "BYPASS");
+    }
 
     let messages = body.messages;
     if (plan.privacy === "redact") {
@@ -179,6 +219,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
     const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
 
+    // Slow path: dynamic MCP tool filtering via bifrost (graceful fallback to []).
+    if (plan.path === "slow") {
+      const bifrost = deps.bifrost ?? (process.env.BIFROST_URL ? new BifrostAdapter() : undefined);
+      if (bifrost) {
+        const tools = await bifrost.filterTools(prompt, 5).catch(() => [] as unknown[]);
+        plan = { ...plan, mcp_tools: { allowed_tools: (tools as { name: string }[]).map((t) => t.name), filter_mode: "allowlist" } };
+      }
+    }
+
     let breaker = breakers.get(engine.name);
     if (!breaker) {
       breaker = new CircuitBreaker(3, 5000);
@@ -199,14 +248,31 @@ export function createApp(deps: AppDeps = {}): Hono {
       const completion = await engine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
-      if (idemKey) idem.set(idemKey, completion);
+      // Verifier + cascade recovery on the slow path when a fallback engine is configured.
+      const verifyMode = plan.verifier.mode;
+      const fallback = deps.fallbackEngine;
+      let final = completion;
+      if (!body.stream && verifyMode === "deterministic" && fallback) {
+        const cascade = await executeWithCascade(
+          async () => completion.choices?.[0]?.message?.content ?? "",
+          async (reason) => {
+            const retry = await fallback.chat(upstreamReq, abort.signal);
+            return retry.choices?.[0]?.message?.content ?? "";
+          },
+          (content) => verifyResponse(content, verifyMode),
+        );
+        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
+      }
+      if (!body.stream && lastUser && plan.privacy !== "redact") cache.set(prompt, final);
+      if (idemKey) idem.set(idemKey, final);
+      if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
       const explain = c.req.header("X-ControlPlane-Explain") === "true";
       if (explain) {
         c.header("X-Rora-Path", plan.path);
         c.header("X-Rora-Privacy", plan.privacy);
         c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
       }
-      return c.json(explain ? { ...completion, rora_plan: plan } : completion);
+      return c.json(explain ? { ...final, rora_plan: plan } : final);
     } catch (e) {
       const aborted = abort.signal.aborted;
       abort.dispose();

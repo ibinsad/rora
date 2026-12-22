@@ -17,6 +17,9 @@ import { runEvals } from "./core/4-telemetry/evals";
 import { scanLocalModels, findAdaptersForKeyword, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { LocalDirectorSupervisor, runDirectorSweepOnce } from "./core/5-verification/director";
 import { FileHitlStore } from "./core/5-verification/hitl-store";
+import { auditStackRegistry } from "./radar/auditor";
+import { sanitizePrompt } from "./evolution/prompt-evolution/sanitizer";
+import { ShadowBandit } from "./evolution/prompt-evolution/shadow-bandit";
 import type { DirectorMode } from "./core/contracts";
 
 export { runDirectorSweepOnce };
@@ -154,3 +157,21 @@ function shutdown() {
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+
+/** Testable one-shot radar audit (license audit of the stack registry). */
+export function runRadarAuditOnce(): unknown {
+  const report = auditStackRegistry();
+  console.log(`[radar] audit: checked=${report.checked} rejected=${report.rejected.length}`);
+  return report;
+}
+
+/** Testable one-shot evolution tick: sanitize candidate prompt + bandit decision. */
+export function runEvolutionTickOnce(): unknown {
+  const candidate = "Summarize the stack registry and report rejected licenses.";
+  const sanitize = sanitizePrompt(candidate);
+  const bandit = new ShadowBandit("champion");
+  bandit.record("champion", true, 120);
+  const decision = bandit.decide();
+  console.log(`[evolution] tick: sanitize=${sanitize.ok} promote=${decision.promote}`);
+  return { sanitize, decision };
+}

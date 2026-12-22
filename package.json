@@ -5,11 +5,16 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
+    "cli": "bun run src/cli/index.ts",
     "dev": "bun run src/server.ts",
     "start": "bun run src/server.ts",
     "worker": "bun run src/worker.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "eval:routing": "bun run evals/routing-bench.ts",
+    "eval:chaos": "bun run evals/chaos-resilience.ts",
+    "eval:prompts": "bun run evals/prompt-regression.ts"
   },
+  "bin": { "rora": "src/cli/index.ts" },
   "dependencies": {
     "hono": "^4.6.0",
     "yaml": "^2.6.0",
