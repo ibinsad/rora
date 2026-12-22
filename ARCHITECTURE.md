@@ -1,5 +1,7 @@
 # RORA Architecture — v0.1.0-pre-alpha
 
+> ⚠️ **Status: specification, not implementation.** This document is the authoritative *blueprint* of the Router of Routers Architecture. Only the L0 deterministic funnel, `/health`, `/v1/plan` dry-run planner, core contracts and modular Docker profiles are implemented (see README "Implementation Status"). The hexagonal layering, Fast/Slow Path engines, evolution/radar workers, admin API and CLI bootstrap described below are planned targets, not shipped code.
+
 Technical specification of the Router of Routers Architecture (RORA), a self-hosted AI Control Plane. This document is the authoritative blueprint; `config/stack-registry.yaml`, `docker-compose.yml` and this file must stay in sync with the repository list below.
 
 ## 1. Vision and Guiding Principle
@@ -21,7 +23,8 @@ These exact repositories are used in `config/stack-registry.yaml`, `docker-compo
 | Role | Repository | License |
 | --- | --- | --- |
 | Semantic Router | `vllm-project/semantic-router` | Apache-2.0 |
-| Harness Router | `harnessrouter/harnessrouter` | Apache-2.0 |
+| Harness Router | `harnessrouter/harnessrouter` (alternative: `davidondrej/cloudroom`, native Hermes support + Director pattern) | Apache-2.0 |
+| Director (Auto-HITL) | `davidondrej/cloudroom` | Apache-2.0 |
 | MCP Gateway | `maximhq/bifrost` (monitored alternative: `agentgateway/agentgateway`) | Apache-2.0 |
 | Memory — Graphiti | `zepai/graphiti` | MIT |
 | Memory — OpenViking | `openviking/openviking` | Apache-2.0 |
@@ -151,6 +154,10 @@ client ──► 0-gateway (auth, virtual key, budget)
         5-verification: deterministic verifier → cascade recovery → HITL gate
 ```
 
+### Director (Auto-HITL Supervisor)
+
+The Director decides whether a step pauses for human confirmation, driven by learned lessons (`config/director-lessons.yaml`) and the mode in `config/verifiers.yaml` (`off` | `learning` | `autonomous`, `min_confidence_autonomous: 0.85`). Stub implementation: `src/core/5-verification/director.ts` (`LocalDirectorSupervisor`); the worker logs the sweep loop (`DIRECTOR_MODE`). Reference implementation upstream: `davidondrej/cloudroom`.
+
 ### Hexagonal layering
 
 ```
@@ -159,6 +166,8 @@ src/core/0-gateway … 5-verification ← pure routing logic + Zod schemas
 src/adapters/*         ← replaceable connectors (routers, memory, tools, observability)
 src/server.ts          ← HTTP surface only; no business logic
 ```
+
+Current implementation directories map onto the target layers as: `2-planner` → planner (dimension 5) + L0 ingress heuristics; `3-router` → routing/model selection; `4-telemetry` → observability adapters; `5-executor` → execution engines. The remaining target layers (`0-gateway`, `1-ingress`, `3-context`, `4-execution`, `5-verification`, `adapters/*`, `evolution/`, `radar/`, `admin-api/`, `cli/`, `config/snapshots/`) exist as scaffold directories.
 
 ### Strangler Fig replacement loop (radar)
 

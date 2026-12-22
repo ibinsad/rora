@@ -1,6 +1,8 @@
 # RORA — Router of Routers Architecture
 
 > ⚠️ **Pre-Alpha (v0.1.0-pre-alpha)** — Experimental architecture & core stub. Not yet tested in production.
+>
+> ⚠️ **ARCHITECTURE.md and this README are a specification (blueprint), not an implementation.** Only the L0 deterministic funnel, `/health`, `/v1/plan` dry-run planner, core contracts and modular Docker profiles exist as runnable code. Everything else described below (Fast/Slow Path engines, semantic router, memory providers, admin API, evolution/radar workers, CLI bootstrap) is a planned target, not shipped code.
 
 RORA is a self-hosted AI Control Plane: a single OpenAI-compatible endpoint that orchestrates inference routers, agentic harnesses, MCP tool gateways, unified memory layers, and self-evolution workers behind one deterministic routing funnel.
 
@@ -13,6 +15,9 @@ RORA is a self-hosted AI Control Plane: a single OpenAI-compatible endpoint that
 | L0 deterministic classifier (`src/core/2-planner/classifier.ts`) | ✅ Ready |
 | ExecutionPlan Zod schema (`src/core/2-planner/schema.ts`) | ✅ Ready |
 | Core contracts (`src/core/contracts/index.ts`) | ✅ Ready (interfaces only) |
+| Director (Auto-HITL Supervisor) stub (`src/core/5-verification/director.ts`) | 🚧 Stub |
+| Obsidian memory adapter (`src/adapters/memory/obsidian.ts`) | ✅ Ready |
+| CI workflow (`.github/workflows/ci.yml`) | ✅ Ready |
 | Async worker stub (`src/worker.ts`) | 🚧 Stub / Planned |
 | `POST /v1/chat/completions`, `POST /v1/responses` | 🚧 Stub / Planned |
 | `WS /live` (streaming audio/multimodal) | 🚧 Stub / Planned |
@@ -32,6 +37,7 @@ RORA does not reimplement commodity infrastructure. It orchestrates replaceable 
 | --- | --- | --- | --- |
 | Semantic Router | vLLM Semantic Router | `vllm-project/semantic-router` | Apache-2.0 |
 | Harness Router | HarnessRouter | `harnessrouter/harnessrouter` | Apache-2.0 |
+| Director (Auto-HITL) | `davidondrej/cloudroom` | Apache-2.0 |
 | MCP Gateway | Bifrost | `maximhq/bifrost` | Apache-2.0 |
 | Memory & Second Brain | Graphiti | `zepai/graphiti` | MIT |
 | Memory & Second Brain | OpenViking (L0/L1/L2) | `openviking/openviking` | Apache-2.0 |

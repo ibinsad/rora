@@ -81,6 +81,7 @@ export function classifyL0(req: PlanRequest): ExecutionPlan {
     verifier: { mode: slow ? "deterministic" : "none", escalation: "none", hitl_gate: false },
     timeout_budgets: { L0_ms: 1, L1_ms: 15, L2_ms: 400, fast_path_total_ms: 50, slow_path_total_ms: 800 },
     kill_switch: { max_steps: 8, max_wall_time_ms: 60000, max_cost_usd: 0.1 },
+    director_mode: "learning",
   };
 
   return ExecutionPlanSchema.parse(plan);

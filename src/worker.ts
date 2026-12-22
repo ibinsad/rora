@@ -120,6 +120,9 @@ worker.on("failed", (job, err) => console.error(`[worker] failed: ${job?.id}`, e
 
 console.log("[rora-worker] listening for jobs on queue 'rora-jobs'");
 
+const DIRECTOR_MODE = process.env.DIRECTOR_MODE ?? "learning";
+console.log(`[rora-worker] director sweep loop: mode=${DIRECTOR_MODE}`);
+
 // Heartbeat to keep container alive.
 const heartbeat = setInterval(() => {
   // No-op; real health checks land in a later phase.

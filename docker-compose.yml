@@ -24,6 +24,10 @@ services:
       - "4000:4000"
     volumes:
       - ./.hrkey:/app/.hrkey:ro
+      # Obsidian second brain (stack-registry: memory_obsidian).
+      # Vault is read-only; Inbox is the only writable surface.
+      - ${OBSIDIAN_VAULT_PATH:-./data/vault}:/vault:ro
+      - ${OBSIDIAN_VAULT_PATH:-./data/vault}/Inbox:/vault-inbox:rw
     depends_on:
       redis:
         condition: service_healthy
@@ -160,6 +164,8 @@ services:
     volumes:
       - ./.hrkey:/app/.hrkey:ro
       - worker-data:/app/data
+      # Inbox writes only — the worker persists memory candidates there.
+      - ${OBSIDIAN_VAULT_PATH:-./data/vault}/Inbox:/vault-inbox:rw
     depends_on:
       redis:
         condition: service_healthy
