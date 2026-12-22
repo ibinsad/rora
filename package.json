@@ -1,7 +1,7 @@
 {
   "name": "rora",
   "version": "0.2.0",
-  "description": "RORA — Self-hosted AI Control Plane & Router of Routers (OpenAI-compatible, L0/L1 routing, privacy redaction, Director Auto-HITL, MCP & memory orchestration)",
+  "description": "Self-hosted OpenAI-compatible AI gateway for local and cloud LLMs.",
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
