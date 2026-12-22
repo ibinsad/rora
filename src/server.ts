@@ -2,240 +2,358 @@ import { Hono } from "hono";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
+import { redactSensitiveData } from "./core/1-ingress/privacy";
+import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
+import { ollamaEngine } from "./adapters/routers/ollama";
+import type { ChatEngine } from "./adapters/routers/openai-compat";
+import { semanticRouterEngine } from "./adapters/routers/semantic-router";
+import { ObsidianMemoryProvider } from "./adapters/memory/obsidian";
 
-const app = new Hono();
+const PlanRequestSchema = z.object({
+  prompt: z.string().min(1),
+  app_id: z.string().optional(),
+  local_only: z.boolean().optional(),
+});
+
+const ChatRequestSchema = z.object({
+  model: z.string().optional(),
+  messages: z.array(z.object({ role: z.string(), content: z.string() })).min(1),
+  stream: z.boolean().optional(),
+  temperature: z.number().optional(),
+  max_tokens: z.number().int().positive().optional(),
+  app_id: z.string().optional(),
+  local_only: z.boolean().optional(),
+  user: z.string().optional(),
+});
+
+const VAULT_RE = /(^|\s)@vault(\s|$)/i;
+
 const STARTED_AT = Date.now();
 
-app.get("/health", (c) =>
-  c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
-);
+export interface AppDeps {
+  ollama?: ChatEngine;
+  semanticRouter?: ChatEngine;
+  obsidianVaultPath?: string;
+  upstreamTimeoutMs?: number;
+}
 
-app.post("/v1/plan", async (c) => {
-  const t0 = performance.now();
-  let body: PlanRequest;
-  try {
-    const raw = await c.req.json();
-    if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
-    body = raw as PlanRequest;
-  } catch {
-    return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
-  }
+export function createApp(deps: AppDeps = {}): Hono {
+  const app = new Hono();
+  const breakers = new Map<string, CircuitBreaker>();
 
-  const plan = classifyL0(body);
-  const latency = Math.round((performance.now() - t0) * 100) / 100;
-  const signals = detectL0(body.prompt);
+  app.get("/health", (c) =>
+    c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
+  );
 
-  // Build trace steps from actual execution.
-  const steps: TraceStep[] = [
-    { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
-    {
-      name: "L0 classify",
-      detail: Object.entries(signals).filter(([, v]) => v).map(([k]) => k).join(", ") || "no signals",
-      status: "ok",
-      ms: 0,
-    },
-    {
-      name: "privacy gate",
-      detail: `mode=${plan.privacy} (pii=${signals.pii_detected}, secrets=${signals.secrets_detected})`,
-      status: "ok",
-      ms: 0,
-    },
-    {
-      name: "path select",
-      detail: `${plan.path} (heavy=${signals.code_command || signals.vault_command || signals.coding_intent ? "yes" : "no"}, prep=${signals.long_prompt || signals.attachment ? "yes" : "no"})`,
-      status: "ok",
-      ms: 0,
-    },
-    {
-      name: "route target",
-      detail: `provider=${plan.target.provider} model=${plan.target.model} harness=${plan.target.harness}`,
-      status: "ok",
-      ms: 0,
-    },
-    { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
-  ];
-
-  recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
-
-  const explain = c.req.header("X-ControlPlane-Explain") === "true";
-  if (explain) {
-    return c.json({ plan, explain: true });
-  }
-  return c.json(plan);
-});
-
-// --- Telemetry API ---
-
-app.get("/api/traces", (c) => {
-  const limit = Number(c.req.query("limit") ?? 50);
-  return c.json(getTraces(limit));
-});
-
-app.get("/api/metrics", (c) => {
-  const agg = pushSnapshot();
-  return c.json({ aggregate: agg, snapshots: getSnapshots() });
-});
-
-app.get("/api/evals", (c) => {
-  return c.json(runEvals());
-});
-
-app.get("/api/upstream", (c) => {
-  try {
-    const path = join(process.cwd(), "config", "upstream.yaml");
-    const raw = readFileSync(path, "utf-8");
-    const data = parseYaml(raw);
-    return c.json(data);
-  } catch (e) {
-    return c.json({ error: "failed_to_load_upstream", detail: String(e) }, 500);
-  }
-});
-
-app.get("/api/status", async (c) => {
-  const uptime_s = Math.round((Date.now() - STARTED_AT) / 1000);
-  
-  // Probe non-core services dynamically.
-  const probes: Array<{ name: string; url?: string; env?: string; path: string }> = [
-    { name: "semantic-router", env: "SEMANTIC_ROUTER_URL", path: "/health" },
-    { name: "harness-router", env: "HARNESS_ROUTER_URL", path: "/api/harness" },
-    { name: "bifrost", env: "BIFROST_URL", path: "/health" },
-    { name: "openviking", env: "OPENVIKING_URL", path: "/health" },
-    { name: "graphiti", env: "GRAPHITI_URL", path: "/health" },
-  ];
-
-  const components: Array<{ name: string; status: string }> = [
-    { name: "control-plane", status: "ok" },
-    { name: "redis", status: "configured (profile core)" },
-    { name: "phoenix", status: "configured (profile core, :6006)" },
-  ];
-
-  for (const probe of probes) {
-    const url = process.env[probe.env ?? ""];
-    if (!url) {
-      components.push({ name: probe.name, status: "not configured" });
-      continue;
-    }
+  app.post("/v1/plan", async (c) => {
+    const t0 = performance.now();
+    let body: PlanRequest;
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2000);
-      const healthUrl = new URL(probe.path, url).toString();
-      const r = await fetch(healthUrl, { signal: controller.signal, redirect: "manual" });
-      clearTimeout(timeout);
-      const status = r.ok
-        ? "healthy"
-        : r.status === 401 || r.status === 403 || r.status === 307 || r.status === 308
-          ? `authentication required (${r.status})`
-          : `unreachable (${r.status})`;
-      components.push({ name: probe.name, status });
-    } catch (e) {
-      components.push({ name: probe.name, status: `error (${String(e).slice(0, 40)})` });
+      const raw = await c.req.json();
+      if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
+      body = raw as PlanRequest;
+    } catch {
+      return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }
-  }
 
-  return c.json({
-    service: "rora",
-    version: "0.1.0-pre-alpha",
-    uptime_s,
-    started_at: new Date(STARTED_AT).toISOString(),
-    components,
+    const plan = classifyL0(body);
+    const latency = Math.round((performance.now() - t0) * 100) / 100;
+    const signals = detectL0(body.prompt);
+
+    // Build trace steps from actual execution.
+    const steps: TraceStep[] = [
+      { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
+      {
+        name: "L0 classify",
+        detail: Object.entries(signals).filter(([, v]) => v).map(([k]) => k).join(", ") || "no signals",
+        status: "ok",
+        ms: 0,
+      },
+      {
+        name: "privacy gate",
+        detail: `mode=${plan.privacy} (pii=${signals.pii_detected}, secrets=${signals.secrets_detected})`,
+        status: "ok",
+        ms: 0,
+      },
+      {
+        name: "path select",
+        detail: `${plan.path} (heavy=${signals.code_command || signals.vault_command || signals.coding_intent ? "yes" : "no"}, prep=${signals.long_prompt || signals.attachment ? "yes" : "no"})`,
+        status: "ok",
+        ms: 0,
+      },
+      {
+        name: "route target",
+        detail: `provider=${plan.target.provider} model=${plan.target.model} harness=${plan.target.harness}`,
+        status: "ok",
+        ms: 0,
+      },
+      { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
+    ];
+
+    recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+
+    const explain = c.req.header("X-ControlPlane-Explain") === "true";
+    if (explain) {
+      return c.json({ plan, explain: true });
+    }
+    return c.json(plan);
   });
-});
 
-// --- LM Studio dynamic model switching ---
+  // --- OpenAI-compatible chat completions (Sprint 1) ---
 
-app.get("/api/models", async (c) => {
-  const models = await listModels();
-  return c.json({
-    lmstudio_url: process.env.LMSTUDIO_URL ?? "http://host.docker.internal:1234/v1",
-    count: models.length,
-    models: models.map((m) => m.id),
+  app.post("/v1/chat/completions", async (c) => {
+    let body: z.infer<typeof ChatRequestSchema>;
+    try {
+      body = ChatRequestSchema.parse(await c.req.json());
+    } catch {
+      return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
+    }
+
+    const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
+    const plan = classifyL0({ prompt: lastUser?.content ?? "", app_id: body.app_id, local_only: body.local_only });
+
+    let messages = body.messages;
+    if (plan.privacy === "redact") {
+      messages = messages.map((m) => ({ ...m, content: redactSensitiveData(m.content).redactedText }));
+    }
+
+    const vaultPath = deps.obsidianVaultPath ?? process.env.OBSIDIAN_VAULT_PATH;
+    if (lastUser && VAULT_RE.test(lastUser.content) && vaultPath) {
+      const provider = new ObsidianMemoryProvider(vaultPath);
+      const query = lastUser.content.replace(VAULT_RE, " ").trim() || lastUser.content;
+      const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
+      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      const winner = await Promise.race([
+        searchP.then((v) => ({ ok: true as const, v })),
+        delayP.then(() => ({ ok: false as const })),
+      ]);
+      if (winner.ok && winner.v.length > 0) {
+        messages = [
+          { role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` },
+          ...messages,
+        ];
+      }
+    }
+
+    const useSemantic =
+      Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
+    const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
+
+    let breaker = breakers.get(engine.name);
+    if (!breaker) {
+      breaker = new CircuitBreaker(3, 5000);
+      breakers.set(engine.name, breaker);
+    }
+    if (!breaker.allow()) {
+      return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503);
+    }
+
+    const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+    const upstreamReq = { model: body.model, messages, temperature: body.temperature, max_tokens: body.max_tokens };
+    try {
+      if (body.stream) {
+        const up = await engine.chatStream(upstreamReq, abort.signal);
+        abort.dispose();
+        return new Response(up.body, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+      }
+      const completion = await engine.chat(upstreamReq, abort.signal);
+      abort.dispose();
+      breaker.recordSuccess();
+      const explain = c.req.header("X-ControlPlane-Explain") === "true";
+      if (explain) {
+        c.header("X-Rora-Path", plan.path);
+        c.header("X-Rora-Privacy", plan.privacy);
+        c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
+      }
+      return c.json(explain ? { ...completion, rora_plan: plan } : completion);
+    } catch (e) {
+      const aborted = abort.signal.aborted;
+      abort.dispose();
+      breaker.recordFailure();
+      const msg = String(e);
+      const status = aborted || msg.includes("timed out") ? 504 : msg.startsWith("upstream ") ? 503 : 502;
+      const code = status === 504 ? "upstream_timeout" : status === 503 ? "upstream_error" : "upstream_unavailable";
+      return c.json({ error: { message: msg, type: "upstream_error", code } }, status);
+    }
   });
-});
 
-app.get("/api/model-suggest", async (c) => {
-  const prompt = c.req.query("prompt") ?? "";
-  const models = await listModels();
-  const plan = suggestSwitch(models, prompt);
-  return c.json({ suggestion: plan, available: models.map((m) => m.id) });
-});
+  // --- Telemetry API ---
 
-// --- Real LLM execution with dynamic model switching ---
+  app.get("/api/traces", (c) => {
+    const limit = Number(c.req.query("limit") ?? 50);
+    return c.json(getTraces(limit));
+  });
 
-app.post("/v1/execute", async (c) => {
-  const t0 = performance.now();
-  let body: PlanRequest;
-  try {
-    const raw = await c.req.json();
-    if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
-    body = raw as PlanRequest;
-  } catch {
-    return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
-  }
+  app.get("/api/metrics", (c) => {
+    const agg = pushSnapshot();
+    return c.json({ aggregate: agg, snapshots: getSnapshots() });
+  });
 
-  const plan = classifyL0(body);
-  const models = selectExecutionModels(await listModels());
-  const modelIds = models.map((m) => m.id);
-  const result = await executePlan(plan, body.prompt, modelIds);
-  const latency = Math.round((performance.now() - t0) * 100) / 100;
+  app.get("/api/evals", (c) => {
+    return c.json(runEvals());
+  });
 
-  // Record trace with actual execution details.
-  const steps: TraceStep[] = [
-    { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
-    { name: "L0 classify", detail: `path=${plan.path} privacy=${plan.privacy}`, status: "ok", ms: 0 },
-    { name: "model select", detail: `backend=${result.backend} model=${result.model_used}`, status: result.error ? "fail" : "ok", ms: 0 },
-    { name: "execute", detail: result.error ?? `response length=${result.text.length}`, status: result.error ? "fail" : "ok", ms: result.ms },
-  ];
-  recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, result.error ?? null, steps);
+  app.get("/api/upstream", (c) => {
+    try {
+      const path = join(process.cwd(), "config", "upstream.yaml");
+      const raw = readFileSync(path, "utf-8");
+      const data = parseYaml(raw);
+      return c.json(data);
+    } catch (e) {
+      return c.json({ error: "failed_to_load_upstream", detail: String(e) }, 500);
+    }
+  });
 
-  return c.json({ plan, execution: result, latency_ms: latency });
-});
+  app.get("/api/status", async (c) => {
+    const uptime_s = Math.round((Date.now() - STARTED_AT) / 1000);
 
-// --- LoRA auto-download scanner ---
+    // Probe non-core services dynamically.
+    const probes: Array<{ name: string; url?: string; env?: string; path: string }> = [
+      { name: "semantic-router", env: "SEMANTIC_ROUTER_URL", path: "/health" },
+      { name: "harness-router", env: "HARNESS_ROUTER_URL", path: "/api/harness" },
+      { name: "bifrost", env: "BIFROST_URL", path: "/health" },
+      { name: "openviking", env: "OPENVIKING_URL", path: "/health" },
+      { name: "graphiti", env: "GRAPHITI_URL", path: "/health" },
+    ];
 
-app.get("/api/loras/scan", async (c) => {
-  const localModels = await scanLocalModels();
-  // For each unique family keyword, search HF for adapters.
-  const families = new Set(localModels.map((m) => extractFamilyKeyword(m.id)));
-  const adapterCandidates: Record<string, unknown[]> = {};
-  for (const fam of families) {
-    const adapters = await findAdaptersForKeyword(fam);
-    if (adapters.length > 0) adapterCandidates[fam] = adapters;
-  }
-  return c.json({ local_models: localModels, adapter_candidates: adapterCandidates });
-});
+    const components: Array<{ name: string; status: string }> = [
+      { name: "control-plane", status: "ok" },
+      { name: "redis", status: "configured (profile core)" },
+      { name: "phoenix", status: "configured (profile core, :6006)" },
+    ];
 
-app.post("/api/loras/download", async (c) => {
-  let body: { repo_id?: string; url?: string };
-  try {
-    body = await c.req.json();
-  } catch {
-    return c.json({ error: "invalid_body" }, 400);
-  }
-  if (!body.repo_id || !body.url) {
-    return c.json({ error: "missing_fields", detail: "repo_id and url required" }, 400);
-  }
-  const result = await downloadAdapter(body.repo_id, body.url);
-  return c.json(result);
-});
+    for (const probe of probes) {
+      const url = process.env[probe.env ?? ""];
+      if (!url) {
+        components.push({ name: probe.name, status: "not configured" });
+        continue;
+      }
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 2000);
+        const healthUrl = new URL(probe.path, url).toString();
+        const r = await fetch(healthUrl, { signal: controller.signal, redirect: "manual" });
+        clearTimeout(timeout);
+        const status = r.ok
+          ? "healthy"
+          : r.status === 401 || r.status === 403 || r.status === 307 || r.status === 308
+            ? `authentication required (${r.status})`
+            : `unreachable (${r.status})`;
+        components.push({ name: probe.name, status });
+      } catch (e) {
+        components.push({ name: probe.name, status: `error (${String(e).slice(0, 40)})` });
+      }
+    }
 
-// --- Panel UI ---
+    return c.json({
+      service: "rora",
+      version: "0.1.0-pre-alpha",
+      uptime_s,
+      started_at: new Date(STARTED_AT).toISOString(),
+      components,
+    });
+  });
 
-app.get("/", (c) => {
-  try {
-    const path = join(process.cwd(), "src", "panel", "index.html");
-    const html = readFileSync(path, "utf-8");
-    return c.html(html);
-  } catch {
-    return c.text("Panel not found. Ensure src/panel/index.html exists.", 404);
-  }
-});
+  // --- LM Studio dynamic model switching ---
 
+  app.get("/api/models", async (c) => {
+    const models = await listModels();
+    return c.json({
+      lmstudio_url: process.env.LMSTUDIO_URL ?? "http://host.docker.internal:1234/v1",
+      count: models.length,
+      models: models.map((m) => m.id),
+    });
+  });
+
+  app.get("/api/model-suggest", async (c) => {
+    const prompt = c.req.query("prompt") ?? "";
+    const models = await listModels();
+    const plan = suggestSwitch(models, prompt);
+    return c.json({ suggestion: plan, available: models.map((m) => m.id) });
+  });
+
+  // --- Real LLM execution with dynamic model switching ---
+
+  app.post("/v1/execute", async (c) => {
+    const t0 = performance.now();
+    let body: PlanRequest;
+    try {
+      const raw = await c.req.json();
+      if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
+      body = raw as PlanRequest;
+    } catch {
+      return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
+    }
+
+    const plan = classifyL0(body);
+    const models = selectExecutionModels(await listModels());
+    const modelIds = models.map((m) => m.id);
+    const result = await executePlan(plan, body.prompt, modelIds);
+    const latency = Math.round((performance.now() - t0) * 100) / 100;
+
+    // Record trace with actual execution details.
+    const steps: TraceStep[] = [
+      { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
+      { name: "L0 classify", detail: `path=${plan.path} privacy=${plan.privacy}`, status: "ok", ms: 0 },
+      { name: "model select", detail: `backend=${result.backend} model=${result.model_used}`, status: result.error ? "fail" : "ok", ms: 0 },
+      { name: "execute", detail: result.error ?? `response length=${result.text.length}`, status: result.error ? "fail" : "ok", ms: result.ms },
+    ];
+    recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, result.error ?? null, steps);
+
+    return c.json({ plan, execution: result, latency_ms: latency });
+  });
+
+  // --- LoRA auto-download scanner ---
+
+  app.get("/api/loras/scan", async (c) => {
+    const localModels = await scanLocalModels();
+    // For each unique family keyword, search HF for adapters.
+    const families = new Set(localModels.map((m) => extractFamilyKeyword(m.id)));
+    const adapterCandidates: Record<string, unknown[]> = {};
+    for (const fam of families) {
+      const adapters = await findAdaptersForKeyword(fam);
+      if (adapters.length > 0) adapterCandidates[fam] = adapters;
+    }
+    return c.json({ local_models: localModels, adapter_candidates: adapterCandidates });
+  });
+
+  app.post("/api/loras/download", async (c) => {
+    let body: { repo_id?: string; url?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    if (!body.repo_id || !body.url) {
+      return c.json({ error: "missing_fields", detail: "repo_id and url required" }, 400);
+    }
+    const result = await downloadAdapter(body.repo_id, body.url);
+    return c.json(result);
+  });
+
+  // --- Panel UI ---
+
+  app.get("/", (c) => {
+    try {
+      const path = join(process.cwd(), "src", "panel", "index.html");
+      const html = readFileSync(path, "utf-8");
+      return c.html(html);
+    } catch {
+      return c.text("Panel not found. Ensure src/panel/index.html exists.", 404);
+    }
+  });
+
+  return app;
+}
+
+const app = createApp();
 const port = Number(process.env.PORT ?? 4000);
 
 export default {
