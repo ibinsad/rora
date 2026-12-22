@@ -6,6 +6,7 @@ import { runDirectorSweepOnce } from "../core/5-verification/director";
 import type { HitlSessionStore, HitlStatus } from "../core/5-verification/hitl-store";
 import { auditStackRegistry } from "../radar/auditor";
 import { ConfigSnapshotStore } from "../radar/rollback";
+import type { TelemetryExporter } from "../adapters/observability/otel";
 import { join } from "node:path";
 
 const CreateHitlSchema = z.object({
@@ -43,6 +44,7 @@ export interface AdminDeps {
   store: HitlSessionStore;
   breakerStates?: () => Array<{ name: string; state: string }>;
   snapshotsDir?: string;
+  telemetry?: TelemetryExporter;
 }
 
 export function createAdminRoutes(deps: AdminDeps): Hono {
@@ -138,6 +140,11 @@ export function createAdminRoutes(deps: AdminDeps): Hono {
   });
 
   app.get("/radar/audit", (c) => c.json(auditStackRegistry()));
+
+  app.get("/traces", (c) => {
+    const limit = Number(c.req.query("limit") ?? 20);
+    return c.json(deps.telemetry?.recent(limit) ?? []);
+  });
 
   app.get("/snapshots", (c) => {
     const snapStore = new ConfigSnapshotStore({ snapshotsDir: deps.snapshotsDir });

@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -24,6 +25,7 @@ import { ollamaEngine } from "./adapters/routers/ollama";
 import type { ChatEngine } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
 import { ObsidianMemoryProvider } from "./adapters/memory/obsidian";
+import { TelemetryExporter, newSpan } from "./adapters/observability/otel";
 import { createAdminRoutes } from "./admin-api/routes";
 import { LocalDirectorSupervisor } from "./core/5-verification/director";
 import { FileHitlStore, type HitlSessionStore } from "./core/5-verification/hitl-store";
@@ -45,6 +47,16 @@ const ChatRequestSchema = z.object({
   user: z.string().optional(),
 });
 
+const ResponsesRequestSchema = z.object({
+  model: z.string().optional(),
+  input: z.union([z.string().min(1), z.array(z.object({ role: z.string(), content: z.string() })).min(1)]),
+  instructions: z.string().optional(),
+  temperature: z.number().optional(),
+  max_output_tokens: z.number().int().positive().optional(),
+  app_id: z.string().optional(),
+  local_only: z.boolean().optional(),
+});
+
 const VAULT_RE = /(^|\s)@vault(\s|$)/i;
 
 const STARTED_AT = Date.now();
@@ -60,7 +72,10 @@ export interface AppDeps {
   bifrost?: BifrostAdapter;
   fallbackEngine?: ChatEngine;
   snapshotsDir?: string;
+  telemetry?: TelemetryExporter;
 }
+
+const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
 
 export function createApp(deps: AppDeps = {}): Hono {
   const app = new Hono();
@@ -74,12 +89,106 @@ export function createApp(deps: AppDeps = {}): Hono {
   const idem = new IdempotencyCache();
   const cache = new SemanticCache();
   const sessionPins = new SessionPinStore();
+  const telemetry = deps.telemetry ?? new TelemetryExporter();
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir }));
+  function recordSpan(name: string, attributes: Record<string, string | number | boolean>, durationMs: number): void {
+    const span = newSpan(name, attributes);
+    span.durationMs = Math.round(durationMs * 100) / 100;
+    telemetry.record(span);
+  }
+
+  async function runPipeline(input: { prompt: string; messages: { role: string; content: string }[]; model?: string; temperature?: number; max_tokens?: number; app_id?: string; local_only?: boolean }): Promise<Response> {
+    const auth = authBudget.validate(input.app_id, undefined, undefined);
+    if (!auth.ok) return new Response(JSON.stringify({ error: auth.error }), { status: auth.status, headers: { "content-type": "application/json" } });
+    const budget = authBudget.budgetCheck(input.app_id);
+    if (!budget.ok) return new Response(JSON.stringify({ error: budget.error }), { status: budget.status, headers: { "content-type": "application/json" } });
+
+    let plan = classifyL0({ prompt: input.prompt, app_id: input.app_id, local_only: input.local_only });
+    const l1 = classifyL1(plan, input.prompt, input.messages.length);
+    if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
+
+    let messages = input.messages;
+    if (plan.privacy === "redact") {
+      messages = messages.map((m) => ({ ...m, content: redactSensitiveData(m.content).redactedText }));
+    }
+
+    const vaultPath = deps.obsidianVaultPath ?? process.env.OBSIDIAN_VAULT_PATH;
+    if (VAULT_RE.test(input.prompt) && vaultPath) {
+      const provider = new ObsidianMemoryProvider(vaultPath);
+      const query = input.prompt.replace(VAULT_RE, " ").trim() || input.prompt;
+      const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
+      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      const winner = await Promise.race([
+        searchP.then((v) => ({ ok: true as const, v })),
+        delayP.then(() => ({ ok: false as const })),
+      ]);
+      if (winner.ok && winner.v.length > 0) {
+        messages = [{ role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` }, ...messages];
+      }
+    }
+
+    const useSemantic = Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !input.local_only;
+    const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
+
+    if (plan.path === "slow") {
+      const bifrost = deps.bifrost ?? (process.env.BIFROST_URL ? new BifrostAdapter() : undefined);
+      if (bifrost) {
+        const tools = await bifrost.filterTools(input.prompt, 5).catch(() => [] as unknown[]);
+        plan = { ...plan, mcp_tools: { allowed_tools: (tools as { name: string }[]).map((t) => t.name), filter_mode: "allowlist" } };
+      }
+    }
+
+    let breaker = breakers.get(engine.name);
+    if (!breaker) {
+      breaker = new CircuitBreaker(3, 5000);
+      breakers.set(engine.name, breaker);
+    }
+    if (!breaker.allow()) {
+      return new Response(JSON.stringify({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }), { status: 503, headers: { "content-type": "application/json" } });
+    }
+
+    const abort = createRequestAbortSignal(undefined, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+    const upstreamReq = { model: input.model, messages, temperature: input.temperature, max_tokens: input.max_tokens };
+    try {
+      const completion = await engine.chat(upstreamReq, abort.signal);
+      abort.dispose();
+      breaker.recordSuccess();
+      let final = completion;
+      const verifyMode = plan.verifier.mode;
+      const fallback = deps.fallbackEngine;
+      if (verifyMode === "deterministic" && fallback) {
+        const cascade = await executeWithCascade(
+          async () => completion.choices?.[0]?.message?.content ?? "",
+          async () => (await fallback.chat(upstreamReq, abort.signal)).choices?.[0]?.message?.content ?? "",
+          (content) => verifyResponse(content, verifyMode),
+        );
+        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
+      }
+      return new Response(JSON.stringify(final), { status: 200, headers: { "content-type": "application/json" } });
+    } catch (e) {
+      abort.dispose();
+      breaker.recordFailure();
+      const msg = String(e);
+      const upstreamMatch = msg.match(/upstream (\d{3})/);
+      const status = msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
+      const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
+      return new Response(JSON.stringify({ error: { message: msg, type: "upstream_error", code } }), { status, headers: { "content-type": "application/json" } });
+    }
+  }
+
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry }));
 
   app.get("/health", (c) =>
-    c.json({ status: "ok", service: "rora", version: "0.1.0-pre-alpha" })
+    c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
   );
+
+  app.get("/v1/models", (c) => {
+    const models = ["rora-auto", "rora-fast", "rora-slow"];
+    return c.json({
+      object: "list",
+      data: models.map((id) => ({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" })),
+    });
+  });
 
   app.post("/v1/plan", async (c) => {
     const t0 = performance.now();
@@ -127,6 +236,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     ];
 
     recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+    recordSpan("post_v1_plan", { "rora.path": plan.path, "rora.privacy": plan.privacy, "http.status_code": 200 }, latency);
 
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
     if (explain) {
@@ -138,6 +248,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   // --- OpenAI-compatible chat completions (Sprint 1) ---
 
   app.post("/v1/chat/completions", async (c) => {
+    const t0 = performance.now();
     let body: z.infer<typeof ChatRequestSchema>;
     try {
       body = ChatRequestSchema.parse(await c.req.json());
@@ -184,6 +295,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       const hit = cache.get(prompt);
       if (hit.hit) {
         c.header("X-Rora-Cache", "HIT");
+        recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": "HIT", "http.status_code": 200 }, performance.now() - t0);
         if (idemKey) idem.set(idemKey, hit.value);
         return c.json(hit.value);
       }
@@ -248,6 +360,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       const completion = await engine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
+      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheHit ? "HIT" : "MISS", "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
       const fallback = deps.fallbackEngine;
@@ -283,6 +396,36 @@ export function createApp(deps: AppDeps = {}): Hono {
       const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
       return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
     }
+  });
+
+  app.post("/v1/responses", async (c) => {
+    const t0 = performance.now();
+    let body: z.infer<typeof ResponsesRequestSchema>;
+    try {
+      body = ResponsesRequestSchema.parse(await c.req.json());
+    } catch {
+      return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
+    }
+    const messages = typeof body.input === "string"
+      ? [{ role: "user", content: body.input }]
+      : body.input;
+    const prompt = messages.find((m) => m.role === "user")?.content ?? "";
+    const pipeline = await runPipeline({ prompt, messages, model: body.model, temperature: body.temperature, max_tokens: body.max_output_tokens, app_id: body.app_id, local_only: body.local_only });
+    const status = pipeline.status;
+    recordSpan("post_v1_responses", { "http.status_code": status }, performance.now() - t0);
+    if (pipeline.status >= 400) return pipeline;
+    const completion = (await pipeline.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const text = completion.choices?.[0]?.message?.content ?? "";
+    return c.json({
+      id: `resp_${randomUUID()}`,
+      object: "response",
+      created_at: Math.floor(Date.now() / 1000),
+      status: "completed",
+      model: body.model ?? "rora-auto",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+      output_text: text,
+      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    });
   });
 
   // --- Telemetry API ---

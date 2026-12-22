@@ -1,6 +1,6 @@
 {
   "name": "rora",
-  "version": "0.1.0-pre-alpha",
+  "version": "0.2.0",
   "description": "RORA — Self-hosted AI Control Plane & Router of Routers (Pre-Alpha)",
   "type": "module",
   "license": "Apache-2.0",
@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "eval:routing": "bun run evals/routing-bench.ts",
     "eval:chaos": "bun run evals/chaos-resilience.ts",
-    "eval:prompts": "bun run evals/prompt-regression.ts"
+    "eval:prompts": "bun run evals/prompt-regression.ts",
+    "smoke:e2e": "bun run scripts/smoke-e2e.ts",
+    "verify:all": "bun run typecheck && bun test && bun run eval:routing && bun run eval:chaos && bun run eval:prompts && bun run smoke:e2e && bun run cli doctor"
   },
   "bin": { "rora": "src/cli/index.ts" },
   "dependencies": {
