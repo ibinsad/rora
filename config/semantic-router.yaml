@@ -1,5 +1,42 @@
-# Stub config for vllm-project/semantic-router (profile: routers).
-# Real deployment pulls this file into the semantic-router container.
-mode: shadow
-classifiers: []
-routes: []
+# Minimal standalone config for vllm-project/semantic-router (profile: routers).
+#
+# Intentionally minimal on purpose: this file exists to avoid the upstream image's
+# bundled default config, whose `systemone` listener references a guard keyword
+# rule ("prod_database") that does not exist in its own "native-handwritten"
+# recipe. That mismatch crashes the router at startup (router_process_failed).
+#
+# This trimmed config declares only what RORA needs: one OpenAI-compatible HTTP
+# listener on :8080 backed by LM Studio, plus a single default routing recipe.
+version: v0.5
+
+listeners:
+  - name: http-8080
+    address: 0.0.0.0
+    port: 8080
+    timeout: 300s
+
+providers:
+  defaults:
+    model: local-chat
+  models:
+    - name: local-chat
+      provider_model_id: qwen2.5-coder-3b-instruct
+      api_format: openai
+      backend_refs:
+        - name: lmstudio
+          endpoint: http://host.docker.internal:1234/v1
+          protocol: http
+          provider: openai-compatible
+
+recipes:
+  - name: default
+    strategy: priority
+    decisions:
+      - name: local_default
+        description: Route requests to the local LM Studio model.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: local-chat

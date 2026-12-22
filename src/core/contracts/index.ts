@@ -51,3 +51,26 @@ export interface QueuePublisher {
   /** Subscribe to completed jobs. */
   subscribe(queue: string, handler: (payload: Record<string, unknown>) => void): Promise<void>;
 }
+
+/** Director mode: off | learning (pause on lessons) | autonomous (pause below min confidence). */
+export type DirectorMode = "off" | "learning" | "autonomous";
+
+/** A learned lesson that can trigger a HITL pause. */
+export interface Lesson {
+  id: string;
+  trigger: string;
+  confidence: number;
+  reason: string;
+}
+
+export interface HitlDecision {
+  pause: boolean;
+  reason?: string;
+  confidence: number;
+}
+
+/** Auto-HITL Supervisor: decides whether a step must pause for human confirmation. */
+export interface DirectorSupervisor {
+  readonly name: string;
+  shouldPause(event: { risk?: string; confidence?: number }): HitlDecision;
+}

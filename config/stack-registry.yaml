@@ -10,6 +10,10 @@ stack:
     repo: harnessrouter/harnessrouter
     license: Apache-2.0
     role: agentic harness routing (Codex, Claude Code, OpenCode, Aider, Computer Use)
+    alternatives:
+      - repo: davidondrej/cloudroom
+        license: Apache-2.0
+        note: native Hermes support + Director pattern (Auto-HITL Supervisor)
   mcp_gateway:
     repo: maximhq/bifrost
     license: Apache-2.0
@@ -50,6 +54,10 @@ stack:
     repo: Arize-ai/phoenix
     license: MIT (core) / Elastic-2.0 (enterprise components excluded)
     role: tracing and shadow-eval dashboards
+  director:
+    repo: davidondrej/cloudroom
+    license: Apache-2.0
+    role: Director (Auto-HITL Supervisor) control plane — stub in src/core/5-verification/director.ts
 
 radar_candidates:
   mcp_gateway_alternative:

@@ -12,6 +12,9 @@ dist/
 data/
 *.log
 
+# LoRA test/runtime cache (downloaded adapters, test fixtures)
+.loras/
+
 # OS noise
 .DS_Store
 

@@ -7,7 +7,7 @@ import { ExecutionPlanSchema, type ExecutionPlan } from "./schema";
  */
 
 const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-const PHONE_RE = /\+?\d{1,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/;
+const PHONE_RE = /(?:\+\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3}[-.\s]?\d{4}/;
 const API_KEY_RE = /\b(sk|pk|api|key|tok)[-_]?[a-zA-Z0-9]{16,}\b/i;
 const SECRET_ASSIGNMENT_RE = /(password|secret|token|apikey|api_key)\s*[:=]\s*\S+/i;
 const CODING_INTENT_RE = /\b(refactor|implement|fix|debug|patch|add tests?|write tests?)\b/i;
@@ -81,6 +81,7 @@ export function classifyL0(req: PlanRequest): ExecutionPlan {
     verifier: { mode: slow ? "deterministic" : "none", escalation: "none", hitl_gate: false },
     timeout_budgets: { L0_ms: 1, L1_ms: 15, L2_ms: 400, fast_path_total_ms: 50, slow_path_total_ms: 800 },
     kill_switch: { max_steps: 8, max_wall_time_ms: 60000, max_cost_usd: 0.1 },
+    director_mode: "learning",
   };
 
   return ExecutionPlanSchema.parse(plan);

@@ -69,6 +69,8 @@ export const KillSwitch = z.object({
   max_cost_usd: z.number().min(0),
 });
 
+export const DirectorMode = z.enum(["off", "learning", "autonomous"]);
+
 export const ExecutionPlanSchema = z.object({
   path: z.enum(["fast", "medium", "slow"]),
   privacy: PrivacyMode,
@@ -87,6 +89,7 @@ export const ExecutionPlanSchema = z.object({
   verifier: VerifierPlan,
   timeout_budgets: TimeoutBudgets,
   kill_switch: KillSwitch,
+  director_mode: DirectorMode.default("learning"),
 });
 
 export type ExecutionPlan = z.infer<typeof ExecutionPlanSchema>;

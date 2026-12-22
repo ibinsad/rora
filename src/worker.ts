@@ -11,9 +11,18 @@ import Ioredis from "ioredis";
 import { readFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { executePlan } from "./core/5-executor/executor";
+import { listModels, selectExecutionModels } from "./core/3-router/lmstudio";
 import { classifyL0 } from "./core/2-planner/classifier";
 import { runEvals } from "./core/4-telemetry/evals";
 import { scanLocalModels, findAdaptersForKeyword, extractFamilyKeyword } from "./core/3-router/lora-scanner";
+import { LocalDirectorSupervisor, runDirectorSweepOnce } from "./core/5-verification/director";
+import { FileHitlStore } from "./core/5-verification/hitl-store";
+import { auditStackRegistry } from "./radar/auditor";
+import { sanitizePrompt } from "./evolution/prompt-evolution/sanitizer";
+import { ShadowBandit } from "./evolution/prompt-evolution/shadow-bandit";
+import type { DirectorMode } from "./core/contracts";
+
+export { runDirectorSweepOnce };
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 const connection = new Ioredis(REDIS_URL, { maxRetriesPerRequest: null });
@@ -47,7 +56,11 @@ async function handleEvolution(job: { name: string; data: Record<string, unknown
   } else if (job.name === "prompt-evolution") {
     // Use LLM to refine/improve system prompts based on feedback.
     const plan = classifyL0({ prompt: String(job.data.prompt ?? "") });
-    const result = await executePlan(plan, String(job.data.prompt ?? ""), []);
+    const models = selectExecutionModels(await listModels());
+    const result = await executePlan(plan, String(job.data.prompt ?? ""), models.map((m) => m.id));
+    if (result.error) {
+      throw new Error(`prompt evolution failed: ${result.error}`);
+    }
     console.log(`[evolution] prompt evolution via LLM: backend=${result.backend} len=${result.text.length}`);
   }
 }
@@ -115,13 +128,50 @@ worker.on("failed", (job, err) => console.error(`[worker] failed: ${job?.id}`, e
 
 console.log("[rora-worker] listening for jobs on queue 'rora-jobs'");
 
+const DIRECTOR_MODE = (process.env.DIRECTOR_MODE ?? "learning") as DirectorMode;
+console.log(`[rora-worker] director sweep loop: mode=${DIRECTOR_MODE}`);
+
+const director = new LocalDirectorSupervisor(DIRECTOR_MODE);
+director.loadLessons(process.env.DIRECTOR_LESSONS_PATH ?? join(process.cwd(), "config", "director-lessons.yaml"));
+const hitlStore = new FileHitlStore();
+const sweepIntervalMs = Number(process.env.DIRECTOR_SWEEP_INTERVAL_MS ?? 30_000);
+const sweepTimer = setInterval(() => {
+  try {
+    const decisions = runDirectorSweepOnce({ store: hitlStore, director });
+    if (decisions.length > 0) console.log(`[director] sweep: ${decisions.length} decision(s)`, decisions);
+  } catch (e) {
+    console.error(`[director] sweep failed:`, e);
+  }
+}, sweepIntervalMs);
+
 // Heartbeat to keep container alive.
 const heartbeat = setInterval(() => {
   // No-op; real health checks land in a later phase.
 }, 60_000);
 
-process.on("SIGTERM", () => {
+function shutdown() {
   clearInterval(heartbeat);
+  clearInterval(sweepTimer);
   worker.close();
   process.exit(0);
-});
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+/** Testable one-shot radar audit (license audit of the stack registry). */
+export function runRadarAuditOnce(): unknown {
+  const report = auditStackRegistry();
+  console.log(`[radar] audit: checked=${report.checked} rejected=${report.rejected.length}`);
+  return report;
+}
+
+/** Testable one-shot evolution tick: sanitize candidate prompt + bandit decision. */
+export function runEvolutionTickOnce(): unknown {
+  const candidate = "Summarize the stack registry and report rejected licenses.";
+  const sanitize = sanitizePrompt(candidate);
+  const bandit = new ShadowBandit("champion");
+  bandit.record("champion", true, 120);
+  const decision = bandit.decide();
+  console.log(`[evolution] tick: sanitize=${sanitize.ok} promote=${decision.promote}`);
+  return { sanitize, decision };
+}

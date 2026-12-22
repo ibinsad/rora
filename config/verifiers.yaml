@@ -11,3 +11,11 @@ verifiers:
   hitl_gate:
     enabled: true
     pause_on: [high_risk_tool_call, pii_exposure]
+
+# Director mode: Auto-HITL Supervisor (ARCHITECTURE.md §5).
+# Stub implemented in src/core/5-verification/director.ts; worker logs the sweep loop.
+director:
+  mode: learning            # off | learning | autonomous
+  sweep_interval_ms: 30000
+  min_confidence_autonomous: 0.85
+  lessons_path: ./config/director-lessons.yaml

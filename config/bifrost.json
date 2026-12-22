@@ -1,8 +1,51 @@
 {
-  "comment": "Stub MCP gateway config for maximhq/bifrost (profile: mcp). Replace with real tool policy.",
-  "tools": {
-    "allow": [],
-    "deny": ["shell", "browser"],
-    "filter_mode": "allowlist"
+  "$schema": "https://www.getbifrost.ai/schema",
+  "client": {
+    "drop_excess_requests": false,
+    "enable_logging": true,
+    "enforce_auth_on_inference": false
+  },
+  "providers": {
+    "lmstudio-local": {
+      "keys": [
+        {
+          "name": "lmstudio-local-key",
+          "value": "local-no-key-required",
+          "models": ["*"],
+          "weight": 1.0,
+          "aliases": {
+            "local-chat": "qwen2.5-coder-3b-instruct"
+          }
+        }
+      ],
+      "network_config": {
+        "base_url": "http://host.docker.internal:1234",
+        "allow_private_network": true,
+        "default_request_timeout_in_seconds": 120,
+        "max_retries": 1
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true,
+          "embedding": true
+        },
+        "request_path_overrides": {
+          "list_models": "/v1/models",
+          "chat_completion": "/v1/chat/completions",
+          "chat_completion_stream": "/v1/chat/completions",
+          "responses": "/v1/responses",
+          "responses_stream": "/v1/responses",
+          "embedding": "/v1/embeddings"
+        }
+      }
+    }
+  },
+  "config_store": {
+    "enabled": false
   }
 }

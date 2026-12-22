@@ -53,6 +53,11 @@ export async function listModels(): Promise<LmsModel[]> {
   }
 }
 
+export function selectExecutionModels(models: LmsModel[]): LmsModel[] {
+  const loaded = models.filter((m) => m.state === "loaded");
+  return loaded.length > 0 ? loaded : models;
+}
+
 /**
  * Suggest a model switch based on prompt signals.
  * Returns a plan; actual unload/load requires operator confirmation or explicit flag.
