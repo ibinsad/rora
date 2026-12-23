@@ -22,6 +22,7 @@ import { BifrostAdapter } from "./adapters/tools/bifrost";
 import { executeWithCascade, verifyResponse } from "./core/5-verification/verifier";
 import { classifyL1 } from "./core/2-planner/l1-classifier";
 import { ollamaEngine } from "./adapters/routers/ollama";
+import { anthropicToOpenAiRequest, openAiToAnthropicResponse, openAiSseToAnthropicSse } from "./adapters/anthropic-translate";
 import type { ChatEngine, ChatMessage } from "./adapters/routers/openai-compat";
 import { buildModelsUrl, resolveLocalApiKey } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
@@ -612,6 +613,51 @@ export function createApp(deps: AppDeps = {}): Hono {
       output_text: text,
       usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     });
+  });
+
+  // --- Anthropic-compatible messages API (delegates to /v1/chat/completions) ---
+
+  app.post("/v1/messages", async (c) => {
+    let rawBody: Record<string, unknown>;
+    try {
+      rawBody = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ type: "error", error: { type: "invalid_request_error", message: "invalid_body" } }, 400);
+    }
+    if (!Array.isArray(rawBody.messages)) {
+      return c.json({ type: "error", error: { type: "invalid_request_error", message: "invalid_body" } }, 400);
+    }
+    const requestedModel = typeof rawBody.model === "string" && rawBody.model ? rawBody.model : "rora-auto";
+    const oaiBody = anthropicToOpenAiRequest(rawBody);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const auth = c.req.header("authorization");
+    const apiKey = c.req.header("x-api-key");
+    if (auth) headers.authorization = auth;
+    else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key"]) {
+      const v = c.req.header(h);
+      if (v) headers[h] = v;
+    }
+    const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
+    const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
+    const roraHeaders: Record<string, string> = {};
+    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache"]) {
+      const v = up.headers.get(h);
+      if (v) roraHeaders[h] = v;
+    }
+    if (up.status >= 400) {
+      let message = "upstream_error";
+      try {
+        const err = (await up.json()) as { error?: { message?: string } };
+        if (err?.error?.message) message = err.error.message;
+      } catch { /* keep default */ }
+      return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode);
+    }
+    if (rawBody.stream === true && up.body) {
+      return new Response(openAiSseToAnthropicSse(up.body, requestedModel), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
+    }
+    const json = (await up.json()) as Record<string, unknown>;
+    return c.json(openAiToAnthropicResponse(json, requestedModel), 200, roraHeaders);
   });
 
   // --- Telemetry API ---

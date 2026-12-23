@@ -108,8 +108,8 @@ export function generateAgentConnectConfig(
       notes = `Point Hermes OpenAI-compatible provider to ${openaiBaseUrl} with model '${model}'.`;
       break;
     case "claude-code":
-      env = { OPENAI_BASE_URL: openaiBaseUrl, OPENAI_API_KEY: apiKey };
-      notes = "OpenAI-compatible URL ready. Native Anthropic /v1/messages endpoint is planned for RORA v0.3.";
+      env = { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: apiKey };
+      notes = `Claude Code uses RORA native Anthropic endpoint ${baseUrl}/v1/messages.`;
       break;
   }
 
