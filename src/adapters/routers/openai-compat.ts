@@ -41,19 +41,47 @@ export type ChatEngine = ExecutionEngine & {
   chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response>;
 };
 
+export function sanitizeBearerToken(raw: string | undefined): string {
+  return (raw?.trim() || "").replace(/^Bearer\s+/i, "").trim();
+}
+
+export function resolveLocalApiKey(env: Record<string, string | undefined> = process.env): string | undefined {
+  for (const k of ["LOCAL_LLM_API_KEY", "LMSTUDIO_API_KEY", "SEPPIA_API_KEY", "STRATA_API_KEY", "BASALT_API_KEY", "VLLM_API_KEY"]) {
+    const val = sanitizeBearerToken(env[k]);
+    if (val) return val;
+  }
+  return undefined;
+}
+
+export function buildChatCompletionsUrl(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, "");
+  if (clean.endsWith("/chat/completions")) return clean;
+  if (clean.endsWith("/v1") || clean.endsWith("/openai")) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+export function buildModelsUrl(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, "");
+  if (clean.endsWith("/models")) return clean;
+  if (clean.endsWith("/v1") || clean.endsWith("/openai")) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
 /**
  * Shared OpenAI-compatible chat engine factory. The upstream URL is read at
  * call time from the given env var, falling back to the default.
  */
 export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUrl: string): ChatEngine {
-  const url = () => process.env[urlEnv] ?? defaultUrl;
-  const post = (req: ChatRequest, stream: boolean, signal?: AbortSignal) =>
-    fetch(`${url()}/v1/chat/completions`, {
+  const url = () => buildChatCompletionsUrl(process.env[urlEnv] ?? defaultUrl);
+  const post = (req: ChatRequest, stream: boolean, signal?: AbortSignal) => {
+    const localKey = urlEnv === "OLLAMA_URL" ? resolveLocalApiKey() : undefined;
+    return fetch(url(), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: localKey ? { "content-type": "application/json", authorization: `Bearer ${localKey}` } : { "content-type": "application/json" },
       body: JSON.stringify({ ...req, stream }),
       signal,
     });
+  };
 
   return {
     name,

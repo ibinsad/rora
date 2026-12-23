@@ -23,7 +23,15 @@ import { executeWithCascade, verifyResponse } from "./core/5-verification/verifi
 import { classifyL1 } from "./core/2-planner/l1-classifier";
 import { ollamaEngine } from "./adapters/routers/ollama";
 import type { ChatEngine, ChatMessage } from "./adapters/routers/openai-compat";
+import { buildModelsUrl, resolveLocalApiKey } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
+import {
+  resolveCloudTarget,
+  createCloudEngine,
+  getCloudFallbacks,
+  listConfiguredCloudProviders,
+  isFailoverEligibleError,
+} from "./adapters/routers/cloud";
 import { ObsidianMemoryProvider } from "./adapters/memory/obsidian";
 import { TelemetryExporter, newSpan } from "./adapters/observability/otel";
 import { createAdminRoutes } from "./admin-api/routes";
@@ -138,6 +146,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   const cache = new SemanticCache();
   const sessionPins = new SessionPinStore();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
+  const liveModelsCache = new Map<string, { at: number; ids: string[] }>();
   let tunerRequestSeq = 0;
 
   function recordSpan(name: string, attributes: Record<string, string | number | boolean>, durationMs: number): void {
@@ -145,6 +154,12 @@ export function createApp(deps: AppDeps = {}): Hono {
     span.durationMs = Math.round(durationMs * 100) / 100;
     telemetry.record(span);
   }
+
+  const getBreaker = (name: string) => {
+    let b = breakers.get(name);
+    if (!b) { b = new CircuitBreaker(3, 5000); breakers.set(name, b); }
+    return b;
+  };
 
   async function runPipeline(input: { prompt: string; messages: { role: string; content: string }[]; model?: string; temperature?: number; max_tokens?: number; app_id?: string; local_only?: boolean }): Promise<Response> {
     const runPipelineT0 = performance.now();
@@ -244,12 +259,54 @@ export function createApp(deps: AppDeps = {}): Hono {
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
   );
 
-  app.get("/v1/models", (c) => {
+  app.get("/v1/models", async (c) => {
+    const data: Array<{ id: string; object: "model"; created: number; owned_by: string }> = [];
     const models = ["rora-auto", "rora-fast", "rora-slow"];
-    return c.json({
-      object: "list",
-      data: models.map((id) => ({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" })),
-    });
+    for (const id of models) {
+      data.push({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" });
+    }
+    const cloudProviders = listConfiguredCloudProviders();
+    if (cloudProviders.length > 0) {
+      data.push({ id: "rora-cloud", object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" });
+    }
+    if (!deps.ollama && (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim().toLowerCase() !== "none") {
+      const cacheKey = process.env.OLLAMA_URL?.trim() ?? "http://127.0.0.1:11434";
+      const cached = liveModelsCache.get(cacheKey);
+      if (cached && performance.now() - cached.at < 15_000) {
+        for (const id of cached.ids) {
+          data.push({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "local-runner" });
+        }
+      } else {
+        const abortCtrl = new AbortController();
+        const timer = setTimeout(() => abortCtrl.abort(), 200);
+        try {
+          const url = buildModelsUrl(cacheKey);
+          const key = resolveLocalApiKey();
+          const res = await fetch(url, {
+            headers: { authorization: key ? `Bearer ${key}` : "" },
+            signal: abortCtrl.signal,
+          });
+          if (res.ok) {
+            const json = (await res.json()) as { data?: unknown[] };
+            if (Array.isArray(json?.data)) {
+              const ids = json.data.map((m: unknown) => String((m as { id?: string })?.id ?? "").trim()).filter((id) => id !== "");
+              if (liveModelsCache.size > 20) liveModelsCache.clear();
+              liveModelsCache.set(cacheKey, { at: performance.now(), ids });
+              for (const id of ids) {
+                data.push({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "local-runner" });
+              }
+            }
+          }
+        } catch {
+          // swallow all errors silently
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+    const seen = new Set<string>();
+    const dedup = data.filter((m) => !seen.has(m.id) && seen.add(m.id));
+    return c.json({ object: "list", data: dedup });
   });
 
   app.post("/v1/plan", async (c) => {
@@ -339,6 +396,25 @@ export function createApp(deps: AppDeps = {}): Hono {
     const l1 = classifyL1(plan, prompt, body.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
 
+    // Cloud routing resolution and privacy hard-guard (before cache).
+    const explain = c.req.header("X-ControlPlane-Explain") === "true";
+    const cloudRes = resolveCloudTarget(body.model);
+    let privacyFallbackLocal = false;
+    let isCloudRequest = false;
+    let resolvedModel = resolveUpstreamModel(body.model, plan.path);
+    if (cloudRes.kind !== "none") {
+      if (plan.privacy === "redact" || body.local_only) {
+        privacyFallbackLocal = true;
+        resolvedModel = resolveUpstreamModel("rora-auto", plan.path);
+        c.header("X-Rora-Privacy-Fallback", "local");
+      } else if (cloudRes.kind === "missing_key") {
+        return c.json({ error: { message: `Cloud provider "${cloudRes.provider}" is not configured (missing API key)`, type: "invalid_request_error", code: "cloud_provider_not_configured" } }, 400);
+      } else {
+        isCloudRequest = true;
+        resolvedModel = cloudRes.target.model;
+      }
+    }
+
     // Session pinning (X-Rora-Session-Id): preserve model/target/promptVersion across turns.
     const sessionId = c.req.header("x-rora-session-id");
     if (sessionId) {
@@ -353,13 +429,12 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
 
     // Semantic cache lookup (non-stream, not redacted).
-    const resolvedModel = resolveUpstreamModel(body.model, plan.path);
     const hasTools = (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice !== undefined || body.messages.some((m) => m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
     const tuningPick = paramTuner.selectVariant(tunerRequestSeq++);
     const effectiveTemp = body.temperature ?? tuningPick.variant.params.temperature;
     const effectiveTopP = body.top_p ?? tuningPick.variant.params.top_p;
     const effectiveMaxTokens = body.max_tokens === undefined && body.max_completion_tokens === undefined ? tuningPick.variant.params.max_tokens : body.max_tokens;
-    const cacheKey = JSON.stringify({ m: resolvedModel, t: effectiveTemp, msgs: body.messages });
+    const cacheKey = JSON.stringify({ m: resolvedModel, t: effectiveTemp, msgs: body.messages, target: isCloudRequest && cloudRes.kind === "ready" ? `cloud:${cloudRes.target.provider}` : "local" });
     let cacheHit = false;
     if (!body.stream && !hasTools && plan.privacy !== "redact" && lastUser) {
       const hit = cache.get(cacheKey);
@@ -402,6 +477,8 @@ export function createApp(deps: AppDeps = {}): Hono {
     const useSemantic =
       Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
     const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
+    const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
+    const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
 
     // Slow path: dynamic MCP tool filtering via bifrost (graceful fallback to []).
     if (plan.path === "slow") {
@@ -412,27 +489,59 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
-    let breaker = breakers.get(engine.name);
-    if (!breaker) {
-      breaker = new CircuitBreaker(3, 5000);
-      breakers.set(engine.name, breaker);
-    }
-    if (!breaker.allow()) {
-      return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503);
-    }
-
+    const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
     const upstreamReq = { model: resolvedModel, messages, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    if (!breaker.allow()) {
+      const fbRes = await tryCloudFailover();
+      if (fbRes) return fbRes;
+      return c.json({ error: { message: `circuit open for ${selectedEngine.name}`, type: "upstream_error", code: "circuit_open" } }, 503);
+    }
+    async function tryCloudFailover(): Promise<Response | null> {
+      if (isCloudRequest || body.stream || process.env.RORA_CLOUD_FALLBACK !== "true" || plan.privacy === "redact" || body.local_only || c.req.raw.signal.aborted) return null;
+      for (const fb of getCloudFallbacks().slice(0, 2)) {
+        let fbBreaker = getBreaker(`cloud:${fb.provider}`);
+        if (!fbBreaker.allow()) continue;
+        const fbAbort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+        try {
+          const fbCompletion = await createCloudEngine(fb).chat({ ...upstreamReq, model: fb.model }, fbAbort.signal);
+          fbBreaker.recordSuccess();
+          c.header("X-Rora-Failover", `${fb.provider}/${fb.model}`);
+          c.header("X-Rora-Cache", "BYPASS");
+          if (explain) {
+            c.header("X-Rora-Model", fb.model);
+            c.header("X-Rora-Provider", fb.provider);
+          }
+          recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
+          if (idemKey) idem.set(idemKey, fbCompletion);
+          return c.json(explain ? { ...fbCompletion, rora_plan: plan } : fbCompletion);
+        } catch (fbErr) {
+          if (isFailoverEligibleError(fbErr)) fbBreaker.recordFailure();
+          continue;
+        } finally {
+          fbAbort.dispose();
+        }
+      }
+      return null;
+    }
     try {
       if (body.stream) {
-        const up = await engine.chatStream(upstreamReq, abort.signal);
+        const up = await selectedEngine.chatStream(upstreamReq, abort.signal);
         abort.dispose();
-        return new Response(up.body, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+        breaker.recordSuccess();
+        const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
+        if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
+        if (explain) {
+          streamHeaders["X-Rora-Path"] = plan.path;
+          streamHeaders["X-Rora-Model"] = resolvedModel;
+          streamHeaders["X-Rora-Provider"] = providerLabel;
+        }
+        return new Response(up.body, { status: 200, headers: streamHeaders });
       }
-      const completion = await engine.chat(upstreamReq, abort.signal);
+      const completion = await selectedEngine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
-      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheHit ? "HIT" : "MISS", "http.status_code": 200 }, performance.now() - t0);
+      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheHit ? "HIT" : "MISS", "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
       const fallback = deps.fallbackEngine;
@@ -451,20 +560,22 @@ export function createApp(deps: AppDeps = {}): Hono {
       if (!body.stream && !hasTools && lastUser && plan.privacy !== "redact") cache.set(cacheKey, final);
       if (idemKey) idem.set(idemKey, final);
       if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
-      paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
-      const explain = c.req.header("X-ControlPlane-Explain") === "true";
+      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
       if (explain) {
         c.header("X-Rora-Path", plan.path);
         c.header("X-Rora-Privacy", plan.privacy);
         c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
         c.header("X-Rora-Model", resolvedModel);
+        c.header("X-Rora-Provider", providerLabel);
         c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
       return c.json(explain ? { ...final, rora_plan: plan } : final);
     } catch (e) {
       const aborted = abort.signal.aborted;
       abort.dispose();
-      breaker.recordFailure();
+      if (!c.req.raw.signal.aborted && isFailoverEligibleError(e)) breaker.recordFailure();
+      const fbRes = await tryCloudFailover();
+      if (fbRes) return fbRes;
       const msg = String(e);
       const upstreamMatch = msg.match(/upstream (\d{3})/);
       const status = aborted || msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
