@@ -19,16 +19,24 @@ export interface Redaction {
 export interface RedactionResult {
   redactedText: string;
   redactions: Redaction[];
+  placeholders: Record<string, string>;
 }
 
 export function redactSensitiveData(text: string): RedactionResult {
   let out = text;
   const redactions: Redaction[] = [];
+  const placeholders: Record<string, string> = {};
 
-  const apply = (re: RegExp, placeholder: string, type: string, replacer?: (m: string) => string) => {
+  const apply = (re: RegExp, base: string, type: string, valueOf?: (m: string) => string, wrap?: (ph: string) => string) => {
     const matches = out.match(re);
     if (matches && matches.length > 0) {
-      out = out.replace(re, replacer ? replacer : () => placeholder);
+      let n = 0;
+      out = out.replace(re, (m) => {
+        n += 1;
+        const ph = n === 1 ? base : `${base}_${n}`;
+        placeholders[ph] = valueOf ? valueOf(m) : m;
+        return wrap ? wrap(ph) : ph;
+      });
       redactions.push({ type, count: matches.length });
     }
   };
@@ -38,8 +46,61 @@ export function redactSensitiveData(text: string): RedactionResult {
   apply(API_KEY_RE, "[REDACTED_API_KEY]", "api_key");
   apply(EMAIL_RE, "[REDACTED_EMAIL]", "email");
   apply(SSN_RE, "[REDACTED_SSN]", "ssn");
-  apply(SECRET_RE, "", "secret", (m) => `${m.split(":")[0].split("=")[0]}=[REDACTED_SECRET]`);
+  {
+    const secretMatches = out.match(SECRET_RE);
+    if (secretMatches && secretMatches.length > 0) {
+      let n = 0;
+      out = out.replace(SECRET_RE, (m) => {
+        n += 1;
+        const ph = n === 1 ? "[REDACTED_SECRET]" : `[REDACTED_SECRET_${n}]`;
+        placeholders[ph] = m.split(":").slice(1).join(":") || m.split("=").slice(1).join("=") || m;
+        return `${m.split(":")[0].split("=")[0]}=${ph}`;
+      });
+      redactions.push({ type: "secret", count: secretMatches.length });
+    }
+  }
   apply(PHONE_RE, "[REDACTED_PHONE]", "phone");
 
-  return { redactedText: out, redactions };
+  return { redactedText: out, redactions, placeholders };
+}
+
+/**
+ * Reversible unmasking — literal split/join only, never regex on the value.
+ */
+export function unmaskSensitiveData(text: string, placeholders: Record<string, string>): string {
+  if (!placeholders || Object.keys(placeholders).length === 0) return text;
+  let out = text;
+  for (const [ph, value] of Object.entries(placeholders)) {
+    out = out.split(ph).join(value);
+  }
+  return out;
+}
+
+/**
+ * Unmask choices[].message.content and choices[].message.tool_calls[].function.arguments
+ * without mutating the original completion object.
+ */
+export function unmaskCompletion(completion: Record<string, unknown>, placeholders: Record<string, string>): Record<string, unknown> {
+  if (!placeholders || Object.keys(placeholders).length === 0) return completion;
+  const out: Record<string, unknown> = { ...completion };
+  const choices = completion.choices;
+  if (!Array.isArray(choices)) return out;
+  out.choices = choices.map((ch) => {
+    if (!ch || typeof ch !== "object") return ch;
+    const message = (ch as { message?: Record<string, unknown> }).message;
+    if (!message || typeof message !== "object") return ch;
+    const msg: Record<string, unknown> = { ...message };
+    if (typeof msg.content === "string") msg.content = unmaskSensitiveData(msg.content, placeholders);
+    const toolCalls = msg.tool_calls;
+    if (Array.isArray(toolCalls)) {
+      msg.tool_calls = toolCalls.map((tc) => {
+        if (!tc || typeof tc !== "object") return tc;
+        const fn = (tc as { function?: Record<string, unknown> }).function;
+        if (!fn || typeof fn.arguments !== "string") return tc;
+        return { ...(tc as object), function: { ...fn, arguments: unmaskSensitiveData(fn.arguments as string, placeholders) } };
+      });
+    }
+    return { ...(ch as object), message: msg };
+  });
+  return out;
 }

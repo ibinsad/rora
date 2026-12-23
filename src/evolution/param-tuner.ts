@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface InferenceParams {
@@ -188,8 +188,15 @@ export class ParamAutoTuner {
     return this.getChallenger() as ProfileVariantStats;
   }
 
-  recordOutcome(target: "champion" | "challenger", outcome: OutcomeMetric): void {
-    const slot = target === "champion" ? this.champion : this.challenger;
+  recordOutcome(target: "champion" | "challenger", outcome: OutcomeMetric, variantId?: string): void {
+    let slot: ProfileVariantStats | null;
+    if (variantId) {
+      if (this.champion.variantId === variantId) slot = this.champion;
+      else if (this.challenger && this.challenger.variantId === variantId) slot = this.challenger;
+      else slot = target === "champion" ? this.champion : this.challenger;
+    } else {
+      slot = target === "champion" ? this.champion : this.challenger;
+    }
     if (!slot) return;
     slot.samples += 1;
     if (outcome.verifierPassed) slot.verifierPasses += 1;
@@ -316,7 +323,18 @@ export class ParamAutoTuner {
 
   saveState(filePath: string): void {
     mkdirSync(dirname(filePath), { recursive: true });
-    writeFileSync(filePath, `${JSON.stringify(this.toSnapshot(), null, 2)}\n`, "utf8");
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(tmpPath, `${JSON.stringify(this.toSnapshot(), null, 2)}\n`, "utf8");
+      renameSync(tmpPath, filePath);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // best-effort cleanup
+      }
+      throw err;
+    }
   }
 
   static fromSnapshot(snapshot: ParamTunerSnapshot, bounds: ParameterBounds = DEFAULT_PARAM_BOUNDS): ParamAutoTuner {
