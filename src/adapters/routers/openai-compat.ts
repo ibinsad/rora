@@ -2,7 +2,10 @@ import type { ExecutionEngine, EngineStep, EngineResult } from "../../core/contr
 
 export interface ChatMessage {
   role: string;
-  content: string;
+  content: unknown;
+  name?: string;
+  tool_calls?: unknown;
+  tool_call_id?: string;
 }
 
 export interface ChatRequest {
@@ -10,7 +13,18 @@ export interface ChatRequest {
   messages: ChatMessage[];
   stream?: boolean;
   temperature?: number;
+  top_p?: number;
   max_tokens?: number;
+  max_completion_tokens?: number;
+  tools?: unknown[];
+  tool_choice?: unknown;
+  parallel_tool_calls?: boolean;
+  response_format?: Record<string, unknown>;
+  stream_options?: Record<string, unknown>;
+  stop?: string | string[];
+  seed?: number;
+  presence_penalty?: number;
+  frequency_penalty?: number;
 }
 
 export interface ChatCompletion {

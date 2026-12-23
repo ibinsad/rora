@@ -22,7 +22,7 @@ import { BifrostAdapter } from "./adapters/tools/bifrost";
 import { executeWithCascade, verifyResponse } from "./core/5-verification/verifier";
 import { classifyL1 } from "./core/2-planner/l1-classifier";
 import { ollamaEngine } from "./adapters/routers/ollama";
-import type { ChatEngine } from "./adapters/routers/openai-compat";
+import type { ChatEngine, ChatMessage } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
 import { ObsidianMemoryProvider } from "./adapters/memory/obsidian";
 import { TelemetryExporter, newSpan } from "./adapters/observability/otel";
@@ -40,10 +40,21 @@ const PlanRequestSchema = z.object({
 
 const ChatRequestSchema = z.object({
   model: z.string().optional(),
-  messages: z.array(z.object({ role: z.string(), content: z.string() })).min(1),
+  messages: z.array(z.object({ role: z.string(), content: z.union([z.string(), z.array(z.record(z.string(), z.unknown())), z.null()]).optional() }).passthrough()).min(1),
   stream: z.boolean().optional(),
   temperature: z.number().optional(),
+  top_p: z.number().optional(),
   max_tokens: z.number().int().positive().optional(),
+  max_completion_tokens: z.number().int().positive().optional(),
+  tools: z.array(z.record(z.string(), z.unknown())).optional(),
+  tool_choice: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+  parallel_tool_calls: z.boolean().optional(),
+  response_format: z.record(z.string(), z.unknown()).optional(),
+  stream_options: z.record(z.string(), z.unknown()).optional(),
+  stop: z.union([z.string(), z.array(z.string())]).optional(),
+  seed: z.number().optional(),
+  presence_penalty: z.number().optional(),
+  frequency_penalty: z.number().optional(),
   app_id: z.string().optional(),
   local_only: z.boolean().optional(),
   user: z.string().optional(),
@@ -61,7 +72,41 @@ const ResponsesRequestSchema = z.object({
 
 const VAULT_RE = /(^|\s)@vault(\s|$)/i;
 
+export function extractTextContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((b) => b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string")
+      .map((b) => (b as { text: string }).text)
+      .join("\n");
+  }
+  return "";
+}
+
+export function redactMessageContent(content: unknown): unknown {
+  if (typeof content === "string") return redactSensitiveData(content).redactedText;
+  if (Array.isArray(content)) {
+    return content.map((b) => {
+      if (b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string") {
+        return { ...(b as object), text: redactSensitiveData((b as { text: string }).text).redactedText };
+      }
+      return b;
+    });
+  }
+  return content;
+}
+
 const STARTED_AT = Date.now();
+
+export function resolveUpstreamModel(requestedModel: string | undefined, routePath: "fast" | "medium" | "slow", env: Record<string, string | undefined> = process.env): string {
+  const m = (requestedModel ?? "").trim();
+  if (!m || m === "rora-auto") {
+    return routePath === "slow" ? (env.RORA_SLOW_MODEL || env.OLLAMA_MODEL || "qwen2.5:7b").trim() : (env.OLLAMA_MODEL || "qwen2.5:7b").trim();
+  }
+  if (m === "rora-fast") return (env.OLLAMA_MODEL || "qwen2.5:7b").trim();
+  if (m === "rora-slow") return (env.RORA_SLOW_MODEL || env.OLLAMA_MODEL || "qwen2.5:7b").trim();
+  return m;
+}
 
 export interface AppDeps {
   ollama?: ChatEngine;
@@ -93,6 +138,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   const cache = new SemanticCache();
   const sessionPins = new SessionPinStore();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
+  let tunerRequestSeq = 0;
 
   function recordSpan(name: string, attributes: Record<string, string | number | boolean>, durationMs: number): void {
     const span = newSpan(name, attributes);
@@ -181,7 +227,16 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
   }
 
-  const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(join(process.cwd(), "config", "param-tuner.json"), { temperature: 0.5, top_p: 0.9, min_p: 0, repeat_penalty: 1.1, num_ctx: 4096, max_tokens: 2048, lora_adapter: null });
+  const envFallback = {
+    temperature: Number(process.env.RORA_LLM_TEMPERATURE ?? 0.5),
+    top_p: Number(process.env.RORA_LLM_TOP_P ?? 0.9),
+    min_p: 0,
+    repeat_penalty: 1.1,
+    num_ctx: Number(process.env.RORA_LLM_NUM_CTX ?? 4096),
+    max_tokens: Number(process.env.RORA_LLM_MAX_TOKENS ?? 2048),
+    lora_adapter: null,
+  };
+  const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
 
   app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner }));
 
@@ -278,8 +333,9 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
 
     const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
-    const prompt = lastUser?.content ?? "";
-    let plan = classifyL0({ prompt, app_id: body.app_id, local_only: body.local_only });
+    const prompt = extractTextContent(lastUser?.content);
+    const allContent = body.messages.map((m) => extractTextContent(m.content)).join("\n");
+    let plan = classifyL0({ prompt: allContent, app_id: body.app_id, local_only: body.local_only });
     const l1 = classifyL1(plan, prompt, body.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
 
@@ -297,9 +353,16 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
 
     // Semantic cache lookup (non-stream, not redacted).
+    const resolvedModel = resolveUpstreamModel(body.model, plan.path);
+    const hasTools = (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice !== undefined || body.messages.some((m) => m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
+    const tuningPick = paramTuner.selectVariant(tunerRequestSeq++);
+    const effectiveTemp = body.temperature ?? tuningPick.variant.params.temperature;
+    const effectiveTopP = body.top_p ?? tuningPick.variant.params.top_p;
+    const effectiveMaxTokens = body.max_tokens === undefined && body.max_completion_tokens === undefined ? tuningPick.variant.params.max_tokens : body.max_tokens;
+    const cacheKey = JSON.stringify({ m: resolvedModel, t: effectiveTemp, msgs: body.messages });
     let cacheHit = false;
-    if (!body.stream && plan.privacy !== "redact" && lastUser) {
-      const hit = cache.get(prompt);
+    if (!body.stream && !hasTools && plan.privacy !== "redact" && lastUser) {
+      const hit = cache.get(cacheKey);
       if (hit.hit) {
         c.header("X-Rora-Cache", "HIT");
         recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": "HIT", "http.status_code": 200 }, performance.now() - t0);
@@ -307,19 +370,21 @@ export function createApp(deps: AppDeps = {}): Hono {
         return c.json(hit.value);
       }
       cacheHit = false;
+    } else if (!body.stream && hasTools) {
+      c.header("X-Rora-Cache", "BYPASS");
     } else if (!body.stream) {
       c.header("X-Rora-Cache", "BYPASS");
     }
 
-    let messages = body.messages;
+    let messages = body.messages as ChatMessage[];
     if (plan.privacy === "redact") {
-      messages = messages.map((m) => ({ ...m, content: redactSensitiveData(m.content).redactedText }));
+      messages = messages.map((m) => ({ ...m, content: redactMessageContent(m.content) }));
     }
 
     const vaultPath = deps.obsidianVaultPath ?? process.env.OBSIDIAN_VAULT_PATH;
-    if (lastUser && VAULT_RE.test(lastUser.content) && vaultPath) {
+    if (lastUser && VAULT_RE.test(prompt) && vaultPath) {
       const provider = new ObsidianMemoryProvider(vaultPath);
-      const query = lastUser.content.replace(VAULT_RE, " ").trim() || lastUser.content;
+      const query = prompt.replace(VAULT_RE, " ").trim() || prompt;
       const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
       const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
       const winner = await Promise.race([
@@ -357,7 +422,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     }
 
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { model: body.model, messages, temperature: body.temperature, max_tokens: body.max_tokens };
+    const upstreamReq = { model: resolvedModel, messages, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
     try {
       if (body.stream) {
         const up = await engine.chatStream(upstreamReq, abort.signal);
@@ -383,16 +448,17 @@ export function createApp(deps: AppDeps = {}): Hono {
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
-      if (!body.stream && lastUser && plan.privacy !== "redact") cache.set(prompt, final);
+      if (!body.stream && !hasTools && lastUser && plan.privacy !== "redact") cache.set(cacheKey, final);
       if (idemKey) idem.set(idemKey, final);
       if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
-      paramTuner.recordOutcome("champion", { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
+      paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
       const explain = c.req.header("X-ControlPlane-Explain") === "true";
       if (explain) {
         c.header("X-Rora-Path", plan.path);
         c.header("X-Rora-Privacy", plan.privacy);
         c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
-        c.header("X-Rora-Variant", paramTuner.getChampion().variantId);
+        c.header("X-Rora-Model", resolvedModel);
+        c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
       return c.json(explain ? { ...final, rora_plan: plan } : final);
     } catch (e) {
