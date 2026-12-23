@@ -6,7 +6,7 @@ RORA gives you one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1` in f
 
 > **Why "RORA"?** Router of Routers Architecture: it coordinates multiple routers, local runners and cloud models behind a single interface, picking the fastest, cheapest or most private path per request.
 
-**Status:** v0.2.2 — Bun + TypeScript, 151 tests passing.
+**Status:** v0.3.0 — Bun + TypeScript, 168 tests passing.
 
 ## Quick Start (30 seconds)
 
@@ -35,16 +35,17 @@ Supported clients: `cursor`, `hermes`, `open-webui`, `opencode`, `continue`, `ro
 - **Local Runner Auto-Discovery:** detects Ollama, LM Studio, Seppia, Strata, Basalt, vLLM, estimates default models on CPU/RAM and detects adapters in `.loras/`.
 - **Real Alias & Fast/Slow Routing:** `rora-auto`, `rora-fast` and `rora-slow` are translated to real models (`OLLAMA_MODEL` / `RORA_SLOW_MODEL`), keeping any explicit model intact; exposes `X-Rora-Model` and `X-Rora-Variant` with `X-ControlPlane-Explain: true`.
 - **Coding-Agent Ready (`/v1/chat/completions` & `/v1/responses`):** full passthrough of `tools`, `tool_choice`, `tool_calls`, `role: "tool"`, `role: "developer"`, `max_completion_tokens`, `response_format`, multimodal `content` arrays, SSE streaming and `AbortSignal`.
-- **End-to-End Privacy Redaction & Context-Aware Cache:** redacts email, phone numbers, `password:`/`token=`/`secret=` and API keys across the entire history and text blocks of arrays before upstream; cache is indexed on model + temperature + full conversation with automatic bypass on `tools`.
+- **End-to-End Privacy Redaction & Context-Aware Cache:** redacts email, phone numbers, `password:`/`token=`/`secret=` and API keys across the entire history and text blocks of arrays before upstream; cache is indexed on model + temperature + full conversation with automatic bypass on `tools`. Reversible client-side PII unmasking restores the original values on the JSON response (opt out with `RORA_PRIVACY_UNMASK=false`).
+- **Direct OpenAI-Compatible Cloud Routing:** `openai/`, `openrouter/`, `deepseek/`, `groq/`, `gemini/` and `rora-cloud` forward straight to the provider with a privacy hard-guard (PII never leaves for cloud), opt-in failover (`RORA_CLOUD_FALLBACK=true`), local API-key forwarding and a dynamic `GET /v1/models`.
+- **Native Anthropic Endpoint:** `POST /v1/messages` (JSON, streaming SSE, `tool_use`/`tool_result`) plus `bun run connect claude-code` exporting `ANTHROPIC_BASE_URL`.
+- **Atomic ParamAutoTuner Persistence:** tuner state is written via temp file + rename and outcomes are tracked by exact `variantId`, so concurrent promotions/rollbacks never misattribute latency.
 - **Built-In Web Dashboard (`/ui`) & Live Param Tuning:** live Playground, P50/P95 metrics, Director HITL queue, Quick Connect and `ParamAutoTuner` champion/challenger applied live to requests (with rollback and QLoRA planner via `/admin/tuning*`).
 - **Local-First Security:** loopback-only bind `127.0.0.1` (refuses `0.0.0.0` without auth), `RORA_ADMIN_TOKEN`, optional virtual keys and budgets.
 
 ## Current Scope & Roadmap
 
-- **Direct cloud providers:** `setup` detects cloud API keys in the environment and generates `fallback_chain`, but direct forwarding to OpenAI/Anthropic/Groq is not wired yet (today the gateway forwards to local OpenAI-compatible runners or to an external Semantic Router).
-- **Native Anthropic API:** `/v1/messages` for native use with Claude Code is planned for v0.3.
 - **Runtime LoRA loading:** `.loras/` is detected and tracked in `model-profiles.yaml` and `/admin/tuning`, while dynamic loading for individual runners is planned.
-- **Status:** young project (v0.2.x), designed for local use and active experimentation on coding agents.
+- **Status:** young project (v0.3.x), designed for local use and active experimentation on coding agents.
 
 ## CLI Reference
 

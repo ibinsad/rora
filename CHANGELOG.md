@@ -1,3 +1,10 @@
+## [0.3.0] - 2026-12-23
+
+### Added
+- Step 1: direct OpenAI-compatible cloud routing (`openai/`, `openrouter/`, `deepseek/`, `groq/`, `gemini/`, `rora-cloud`) with privacy hard-guard, opt-in failover, local API-key forwarding and dynamic `GET /v1/models`.
+- Step 2: native Anthropic `POST /v1/messages` (JSON, SSE, tools) and `rora connect claude-code` (`ANTHROPIC_BASE_URL`).
+- Step 3: reversible PII unmasking (`RORA_PRIVACY_UNMASK`) and atomic ParamAutoTuner persistence with exact `variantId` tracking.
+
 ## [0.2.2] - 2026-12-23
 
 ### Fixed
