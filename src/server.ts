@@ -12,7 +12,7 @@ import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
-import { redactSensitiveData } from "./core/1-ingress/privacy";
+import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
 import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/auth-budget";
 import { IdempotencyCache } from "./core/0-gateway/idempotency";
@@ -98,6 +98,32 @@ export function redactMessageContent(content: unknown): unknown {
     return content.map((b) => {
       if (b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string") {
         return { ...(b as object), text: redactSensitiveData((b as { text: string }).text).redactedText };
+      }
+      return b;
+    });
+  }
+  return content;
+}
+
+/**
+ * Redact text and accumulate placeholder -> original mappings into `map`,
+ * renaming placeholders with a progressive sequence so two turns never collide.
+ */
+export function redactIntoPlaceholders(content: unknown, map: Record<string, string>, seq: () => number): unknown {
+  if (typeof content === "string") {
+    const r = redactSensitiveData(content);
+    let text = r.redactedText;
+    for (const [ph, val] of Object.entries(r.placeholders)) {
+      const unique = `${ph}_${seq()}`;
+      text = text.split(ph).join(unique);
+      map[unique] = val;
+    }
+    return text;
+  }
+  if (Array.isArray(content)) {
+    return content.map((b) => {
+      if (b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string") {
+        return { ...(b as object), text: redactIntoPlaceholders((b as { text: string }).text, map, seq) };
       }
       return b;
     });
@@ -452,10 +478,19 @@ export function createApp(deps: AppDeps = {}): Hono {
       c.header("X-Rora-Cache", "BYPASS");
     }
 
+    const requestPlaceholders: Record<string, string> = {};
+    let placeholderSeq = 0;
     let messages = body.messages as ChatMessage[];
     if (plan.privacy === "redact") {
-      messages = messages.map((m) => ({ ...m, content: redactMessageContent(m.content) }));
+      messages = messages.map((m) => ({ ...m, content: redactIntoPlaceholders(m.content, requestPlaceholders, () => ++placeholderSeq) }));
     }
+    const finalizeClientJson = (payload: Record<string, unknown>): Record<string, unknown> => {
+      if (Object.keys(requestPlaceholders).length > 0 && process.env.RORA_PRIVACY_UNMASK !== "false") {
+        c.header("X-Rora-Privacy-Unmasked", "true");
+        return unmaskCompletion(payload, requestPlaceholders);
+      }
+      return payload;
+    };
 
     const vaultPath = deps.obsidianVaultPath ?? process.env.OBSIDIAN_VAULT_PATH;
     if (lastUser && VAULT_RE.test(prompt) && vaultPath) {
@@ -515,7 +550,8 @@ export function createApp(deps: AppDeps = {}): Hono {
           }
           recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
           if (idemKey) idem.set(idemKey, fbCompletion);
-          return c.json(explain ? { ...fbCompletion, rora_plan: plan } : fbCompletion);
+          const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
+          return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
         } catch (fbErr) {
           if (isFailoverEligibleError(fbErr)) fbBreaker.recordFailure();
           continue;
@@ -561,7 +597,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       if (!body.stream && !hasTools && lastUser && plan.privacy !== "redact") cache.set(cacheKey, final);
       if (idemKey) idem.set(idemKey, final);
       if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
-      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) });
+      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
       if (explain) {
         c.header("X-Rora-Path", plan.path);
         c.header("X-Rora-Privacy", plan.privacy);
@@ -570,7 +606,8 @@ export function createApp(deps: AppDeps = {}): Hono {
         c.header("X-Rora-Provider", providerLabel);
         c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
-      return c.json(explain ? { ...final, rora_plan: plan } : final);
+      const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
+      return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
     } catch (e) {
       const aborted = abort.signal.aborted;
       abort.dispose();
