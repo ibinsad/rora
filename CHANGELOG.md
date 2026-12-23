@@ -1,3 +1,8 @@
+## [0.2.2] - 2026-12-23
+
+### Fixed
+- P0 end-to-end fixes: real `rora-auto`/`rora-fast`/`rora-slow` translation, privacy redaction 1:1 on phones/credentials/content arrays, context-aware cache with bypass on tools, full passthrough of `tools`/`tool_calls`/SSE/`max_completion_tokens`, live ParamAutoTuner injection and 8 new integration tests (151/151 green).
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

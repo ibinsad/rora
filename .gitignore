@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+.env.bak
+config/model-profiles.yaml
+config/model-profiles.yaml.bak
+rora-golden-templates*.zip
 .hrkey
 
 # Dependencies and build output

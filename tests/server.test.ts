@@ -9,7 +9,7 @@ describe("control plane HTTP surface", () => {
   test("health and panel", async () => {
     const health = await request("/health");
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ status: "ok", service: "rora", version: "0.2.1" });
+    expect(await health.json()).toEqual({ status: "ok", service: "rora", version: "0.2.2" });
     const panel = await request("/");
     expect(panel.status).toBe(200);
     expect(await panel.text()).toContain("RORA Control Plane");
