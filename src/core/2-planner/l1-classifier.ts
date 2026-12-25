@@ -51,11 +51,12 @@ export function classifyL1(plan: ExecutionPlan, prompt: string, turnCount = 1, r
   if (features.has_code_block || features.has_stack_trace) {
     recommendedPath = "slow";
     confidence = 0.9;
+  } else if (plan.path === "slow") {
+    // Length and conversation depth can promote a route, not demote one.
+    confidence = 0.8;
   } else if (features.prompt_length > 4000 || features.turn_count >= 6) {
     recommendedPath = "medium";
     confidence = 0.75;
-  } else if (plan.path === "slow") {
-    confidence = 0.8;
   } else if (plan.path === "medium") {
     confidence = 0.7;
   }

@@ -49,6 +49,27 @@ test("alias rora-auto/fast/slow resolve to OLLAMA_MODEL / RORA_SLOW_MODEL", asyn
   }
 });
 
+test("auto routing preserves the slow path for coding requests with long context", async () => {
+  const { srv, seen } = mockUpstream();
+  try {
+    await withEnv({ OLLAMA_URL: `http://127.0.0.1:${srv.port}`, SEMANTIC_ROUTER_URL: "", OLLAMA_MODEL: "fast-model:7b", RORA_SLOW_MODEL: "slow-coder:32b", DIRECTOR_MODE: "off" }, async () => {
+      const app = createApp({});
+      const context = "Context. ".repeat(480);
+      for (const prompt of ["Say hello.", `Summarize this: ${context}`, `/code implement the feature. ${context}`]) {
+        const response = await app.request("/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "rora-auto", local_only: true, messages: [{ role: "user", content: prompt }] }),
+        });
+        expect(response.status).toBe(200);
+      }
+      expect(seen.map((body) => body.model)).toEqual(["fast-model:7b", "fast-model:7b", "slow-coder:32b"]);
+    });
+  } finally {
+    srv.stop(true);
+  }
+});
+
 test("privacy redacts phone/secret/token/key/email across all turns", async () => {
   const { srv, seen } = mockUpstream();
   const app = createApp({});
