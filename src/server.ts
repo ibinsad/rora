@@ -145,7 +145,10 @@ export function resolveUpstreamModel(requestedModel: string | undefined, routePa
   return m;
 }
 
+import { ToolRegistry, ToolEvents, completionIds } from "./tool-registry";
+
 export interface AppDeps {
+  toolRegistry?: ToolRegistry;
   ollama?: ChatEngine;
   semanticRouter?: ChatEngine;
   obsidianVaultPath?: string;
@@ -171,6 +174,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   const store = deps.hitlStore ?? new FileHitlStore();
   const apps = deps.apps ?? loadApps();
   const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
+  const registry = deps.toolRegistry ?? new ToolRegistry();
   const idem = new IdempotencyCache();
   const cache = new SemanticCache(256, 600_000, 0.92, false);
   const sessionPins = new SessionPinStore();
@@ -585,6 +589,7 @@ export function createApp(deps: AppDeps = {}): Hono {
           }
           recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
 
+          registry.publish(completionIds(fbCompletion), fb.model);
           const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
           return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
         } catch (fbErr) {
@@ -612,21 +617,43 @@ export function createApp(deps: AppDeps = {}): Hono {
         rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
         const src = up.body as unknown as ReadableStream<Uint8Array>;
         let closed = false;
+        const events = new ToolEvents();
         const reader = src.getReader();
         const stream = new ReadableStream<Uint8Array>({
           async pull(ctrl) {
-            const chunk = await reader.read();
+            let chunk: Awaited<ReturnType<typeof reader.read>>;
+            try {
+              chunk = await reader.read();
+            } catch (error) {
+              if (closed) return;
+              closed = true;
+              rec.error = "upstream_stream_error";
+              ctrl.error(error);
+              return;
+            }
             if (closed) return;
-            if (chunk.done) {
-              rec.stream_complete_ms = performance.now() - t0;
+            try {
+              if (chunk.done) {
+                registry.publish(events.finish(), resolvedModel);
+                rec.stream_complete_ms = performance.now() - t0;
+                closed = true;
+                ctrl.close();
+              } else {
+                events.feed(chunk.value);
+                ctrl.enqueue(chunk.value);
+              }
+            } catch (error) {
+              closed = true;
+              rec.error = error instanceof Error && error.message === "truncated_stream"
+                ? "truncated_stream" : "invalid_tool_call_id";
               ctrl.close();
-            } else {
-              ctrl.enqueue(chunk.value);
+              await reader.cancel().catch(() => undefined);
             }
           },
           async cancel(reason) {
             closed = true;
-            await reader.cancel(reason);
+            rec.error = "client_cancelled";
+            await reader.cancel(reason).catch(() => undefined);
           },
         });
         return new Response(stream, { status: 200, headers: streamHeaders });
@@ -640,7 +667,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       const fallback = deps.fallbackEngine;
       let final = completion;
       stage("verifier");
-      if (!hasTools && !body.stream && verifyMode === "deterministic" && fallback) {
+      if (!hasTools && !completionIds(completion).length && !body.stream && verifyMode === "deterministic" && fallback) {
         const cascade = await executeWithCascade(
           async () => completion.choices?.[0]?.message?.content ?? "",
           async (reason) => {
@@ -651,8 +678,14 @@ export function createApp(deps: AppDeps = {}): Hono {
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
-    if (cacheKey) cache.set(cacheKey, final);
-    if (idemKey) idem.set(idemKey,final);
+      const ids = completionIds(final);
+      registry.publish(ids, resolvedModel);
+      if (ids.length) {
+        if (!privateRequest) cacheStatus = "BYPASS";
+      } else {
+        if (cacheKey) cache.set(cacheKey, final);
+        if (idemKey) idem.set(idemKey, final);
+      }
       if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
       if (explain) {
         c.header("X-Rora-Path", plan.path);
