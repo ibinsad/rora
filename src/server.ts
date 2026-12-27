@@ -442,20 +442,6 @@ export function createApp(deps: AppDeps = {}): Hono {
     privacy = plan.privacy;
     stage("router");
 
-    // Tool receipt contract: when the request carries assistant tool_calls, every tool result must reference one of those ids.
-    const knownToolCallIds = new Set<string>();
-    for (const m of body.messages) {
-      if (m.role === "assistant" && Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) knownToolCallIds.add(String(tc.id));
-    }
-    if (knownToolCallIds.size > 0) {
-      for (const m of body.messages) {
-        if (m.role === "tool" && !knownToolCallIds.has(String(m.tool_call_id))) {
-          traceError = "tool_call_id_mismatch";
-          return c.json({ error: { message: `tool result references unknown tool_call_id "${m.tool_call_id}"`, type: "invalid_request_error", code: traceError } }, 400);
-        }
-      }
-    }
-
     // Cloud routing resolution and privacy hard-guard (before cache).
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
     const cloudRes = resolveCloudTarget(body.model);
@@ -474,6 +460,13 @@ export function createApp(deps: AppDeps = {}): Hono {
         resolvedModel = cloudRes.target.model;
       }
     }
+
+    const receipts = registry.reserve(body.messages, resolvedModel);
+    if (receipts.error) {
+      traceError = active.detail = receipts.error;
+      return c.json({error:{code:traceError, message:traceError, trace_id:traceId}}, 400);
+    }
+    if (receipts.warning) active.detail = receipts.warning;
 
     // Session pinning (X-Rora-Session-Id): preserve model/target/promptVersion across turns.
     const sessionId = c.req.header("x-rora-session-id");
@@ -568,12 +561,14 @@ export function createApp(deps: AppDeps = {}): Hono {
     const upstreamReq = { ...generation, messages };
     stage("executor");
     if (!breaker.allow()) {
+      abort.dispose();
+      receipts.finish?.("retry");
       const fbRes = await tryCloudFailover();
       if (fbRes) return fbRes;
       return c.json({ error: { message: `circuit open for ${selectedEngine.name}`, type: "upstream_error", code: "circuit_open" } }, 503);
     }
     async function tryCloudFailover(): Promise<Response | null> {
-      if (isCloudRequest || body.stream || process.env.RORA_CLOUD_FALLBACK !== "true" || plan.privacy === "redact" || body.local_only || c.req.raw.signal.aborted) return null;
+      if (receipts.tracked || isCloudRequest || body.stream || process.env.RORA_CLOUD_FALLBACK !== "true" || plan.privacy === "redact" || body.local_only || c.req.raw.signal.aborted) return null;
       for (const fb of getCloudFallbacks().slice(0, 2)) {
         let fbBreaker = getBreaker(`cloud:${fb.provider}`);
         if (!fbBreaker.allow()) continue;
@@ -589,7 +584,7 @@ export function createApp(deps: AppDeps = {}): Hono {
           }
           recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
 
-          registry.publish(completionIds(fbCompletion), fb.model);
+          registry.publish(completionIds(fbCompletion), fb.model, body.messages);
           const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
           return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
         } catch (fbErr) {
@@ -627,6 +622,7 @@ export function createApp(deps: AppDeps = {}): Hono {
             } catch (error) {
               if (closed) return;
               closed = true;
+              receipts.finish?.("ambiguous");
               rec.error = "upstream_stream_error";
               ctrl.error(error);
               return;
@@ -634,7 +630,8 @@ export function createApp(deps: AppDeps = {}): Hono {
             if (closed) return;
             try {
               if (chunk.done) {
-                registry.publish(events.finish(), resolvedModel);
+                registry.publish(events.finish(), resolvedModel, body.messages);
+                receipts.finish?.("resolved");
                 rec.stream_complete_ms = performance.now() - t0;
                 closed = true;
                 ctrl.close();
@@ -644,6 +641,7 @@ export function createApp(deps: AppDeps = {}): Hono {
               }
             } catch (error) {
               closed = true;
+              receipts.finish?.("ambiguous");
               rec.error = error instanceof Error && error.message === "truncated_stream"
                 ? "truncated_stream" : "invalid_tool_call_id";
               ctrl.close();
@@ -652,6 +650,7 @@ export function createApp(deps: AppDeps = {}): Hono {
           },
           async cancel(reason) {
             closed = true;
+            receipts.finish?.("ambiguous");
             rec.error = "client_cancelled";
             await reader.cancel(reason).catch(() => undefined);
           },
@@ -679,7 +678,8 @@ export function createApp(deps: AppDeps = {}): Hono {
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
       const ids = completionIds(final);
-      registry.publish(ids, resolvedModel);
+      registry.publish(ids, resolvedModel, body.messages);
+      receipts.finish?.("resolved");
       if (ids.length) {
         if (!privateRequest) cacheStatus = "BYPASS";
       } else {
@@ -699,6 +699,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
     } catch (e) {
       const aborted = abort.signal.aborted;
+      receipts.finish?.(!aborted && e instanceof Error && e.message === "upstream 503" ? "retry" : "ambiguous");
       abort.dispose();
       if (!c.req.raw.signal.aborted && isFailoverEligibleError(e)) breaker.recordFailure();
       const fbRes = await tryCloudFailover();
