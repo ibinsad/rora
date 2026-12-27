@@ -56,7 +56,9 @@ describe("v0.3 cloud routing and dynamic models", () => {
       const app = createApp({});
       await app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "hi" }], tools: [], max_completion_tokens: 222, app_id: "x" }) });
       await app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openrouter/anthropic/claude-3.5-sonnet", messages: [{ role: "user", content: "hi" }] }) });
-      await app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "rora-cloud", messages: [{ role: "user", content: "hi" }] }) });
+      const alias = () => app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "rora-cloud", temperature: 0, top_p: 1, messages: [{ role: "user", content: "hi" }] }) });
+      expect((await alias()).headers.get("X-Rora-Cache")).toBe("MISS");
+      expect((await alias()).headers.get("X-Rora-Cache")).toBe("HIT");
     });
     expect(calls[0].headers.authorization).toBe("Bearer sk-test");
     expect((calls[0].body as { model: string }).model).toBe("gpt-4o-mini");
@@ -66,7 +68,9 @@ describe("v0.3 cloud routing and dynamic models", () => {
     expect((calls[0].body as { app_id?: unknown }).app_id).toBeUndefined();
     expect((calls[1].body as { model: string }).model).toBe("anthropic/claude-3.5-sonnet");
     expect(calls[1].headers["x-title"]).toBe("RORA");
-    expect(calls.length).toBe(2);
+        expect(calls.length).toBe(3);
+        expect(calls[2].body).toMatchObject({ model: "gpt-4o-mini" });
+        expect(calls[2].body).not.toHaveProperty("max_completion_tokens");
     await cloudMock.stop();
     await localMock.stop();
   });

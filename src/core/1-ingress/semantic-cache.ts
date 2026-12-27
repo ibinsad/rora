@@ -53,18 +53,29 @@ export class SemanticCache {
     readonly capacity: number = 256,
     readonly ttlMs: number = 600_000,
     readonly similarityThreshold: number = 0.92,
+    private readonly similarityEnabled: boolean = false,
   ) {}
 
   get(query: string): { hit: boolean; value: unknown; similarity: number } {
     const now = Date.now();
-    const qTokens = new Set(tokenize(query));
+    if (!this.similarityEnabled) {
+      const exact = this.store.get(query);
+      if (!exact || exact.expiresAt <= now) {
+        this.store.delete(query);
+        this.misses++;
+        return { hit: false, value: null, similarity: 0 };
+      }
+      this.hits++;
+      exact.lastAccess = now;
+      return { hit: true, value: exact.value, similarity: 1 };
+    }
     const qTri = trigramSet(query);
     let best: { entry: CacheEntry; sim: number } | null = null;
     for (const entry of this.store.values()) {
       if (entry.expiresAt <= now) continue;
       const exact = entry.key === query;
       const sim = exact ? 1 : jaccard(qTri, entry.trigrams);
-      if (exact || sim >= this.similarityThreshold) {
+      if (exact || (this.similarityEnabled && sim >= this.similarityThreshold)) {
         if (!best || sim > best.sim) best = { entry, sim };
       }
     }
@@ -84,8 +95,8 @@ export class SemanticCache {
       key: query,
       value,
       expiresAt: now + this.ttlMs,
-      tokens: new Set(tokenize(query)),
-      trigrams: trigramSet(query),
+      tokens: this.similarityEnabled ? new Set(tokenize(query)) : new Set(),
+            trigrams: this.similarityEnabled ? trigramSet(query) : new Set(),
       lastAccess: now,
     });
     while (this.store.size > this.capacity) {

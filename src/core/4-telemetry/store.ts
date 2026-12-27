@@ -6,17 +6,20 @@
 export interface TraceStep {
   name: string;
   detail: string;
-  status: "ok" | "fail";
+  status: "ok" | "fail" | "skipped";
   ms: number;
 }
 
 export interface TraceRecord {
+  trace_id?: string;
+  cache_status?: string;
   id: number;
   ts: string;
   prompt_preview: string;
   path: "fast" | "medium" | "slow" | null;
   privacy: string;
   latency_ms: number;
+  stream_complete_ms?: number | null;
   error: string | null;
   steps: TraceStep[];
 }

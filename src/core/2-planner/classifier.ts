@@ -44,8 +44,7 @@ export interface PlanRequest {
  * Build a validated ExecutionPlan from L0 signals.
  * Deterministic: same input -> same plan (idempotent for request coalescing).
  */
-export function classifyL0(req: PlanRequest): ExecutionPlan {
-  const s = detectL0(req.prompt);
+export function classifyL0(req: PlanRequest, s = detectL0(req.prompt)): ExecutionPlan {
 
   // Privacy policy: explicit local_only flag OR pii/secrets -> redact (mask in output, keep local routing)
   const privacy = req.local_only || s.pii_detected || s.secrets_detected ? "redact" : "passthrough";

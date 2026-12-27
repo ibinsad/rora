@@ -10,7 +10,7 @@ describe("telemetry store", () => {
     expect(traces.length).toBe(2);
     expect(traces[0].prompt_preview).toBe("second");
     expect(traces[1].prompt_preview).toBe("first");
-    expect(getTraces().length).toBeGreaterThanOrEqual(before + 2);
+    expect(getTraces().length).toBe(Math.min(50, before + 2));
   });
 
   test("computes aggregate and snapshots", () => {

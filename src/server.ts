@@ -18,6 +18,7 @@ import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/aut
 import { IdempotencyCache } from "./core/0-gateway/idempotency";
 import { SessionPinStore } from "./core/0-gateway/session-pin";
 import { SemanticCache } from "./core/1-ingress/semantic-cache";
+import { canonicalCacheKey } from "./cache/canonicalKey";
 import { BifrostAdapter } from "./adapters/tools/bifrost";
 import { executeWithCascade, verifyResponse } from "./core/5-verification/verifier";
 import { classifyL1 } from "./core/2-planner/l1-classifier";
@@ -62,6 +63,7 @@ const ChatRequestSchema = z.object({
   stream_options: z.record(z.string(), z.unknown()).optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   seed: z.number().optional(),
+  reasoning_effort: z.string().optional(),
   presence_penalty: z.number().optional(),
   frequency_penalty: z.number().optional(),
   app_id: z.string().optional(),
@@ -170,7 +172,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   const apps = deps.apps ?? loadApps();
   const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
   const idem = new IdempotencyCache();
-  const cache = new SemanticCache();
+  const cache = new SemanticCache(256, 600_000, 0.92, false);
   const sessionPins = new SessionPinStore();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
   const liveModelsCache = new Map<string, { at: number; ids: string[] }>();
@@ -381,8 +383,8 @@ export function createApp(deps: AppDeps = {}): Hono {
       { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
     ];
 
-    recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
-    recordSpan("post_v1_plan", { "rora.path": plan.path, "rora.privacy": plan.privacy, "http.status_code": 200 }, latency);
+    const rec = recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+        recordSpan("post_v1_plan", { "rora.path": plan.path, "rora.privacy": plan.privacy, "http.status_code": 200 }, latency);
 
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
     if (explain) {
@@ -395,6 +397,20 @@ export function createApp(deps: AppDeps = {}): Hono {
 
   app.post("/v1/chat/completions", async (c) => {
     const t0 = performance.now();
+    const traceId = crypto.randomUUID();
+    const steps: TraceStep[] = ["ingress","privacy","planner","router","cache","executor","verifier","telemetry"].map(name => ({name,detail:"",status:"skipped",ms:0}));
+    let active = steps[0]!, since = t0;
+    function stage(name:string) {
+      const now = performance.now();
+      active.ms += now-since;
+      active.status = "ok";
+      active = steps.find(step => step.name === name)!;
+      since = now;
+    }
+    let path:"fast"|"medium"|"slow"|null = null;
+    let privacy = "unknown", cacheStatus = "BYPASS";
+    let traceError: string | null = null;
+    const handle = async ():Promise<Response> => {
     let body: z.infer<typeof ChatRequestSchema>;
     try {
       body = ChatRequestSchema.parse(await c.req.json());
@@ -407,21 +423,34 @@ export function createApp(deps: AppDeps = {}): Hono {
     const budget = authBudget.budgetCheck(body.app_id);
     if (!budget.ok) return c.json({ error: budget.error }, budget.status);
 
-    const idemKey = c.req.header("idempotency-key");
-    if (idemKey && !body.stream) {
-      const cached = idem.get(idemKey);
-      if (cached !== null) {
-        c.header("X-Rora-Idempotent-Replay", "true");
-        return c.json(cached);
-      }
-    }
+
 
     const lastUser = [...body.messages].reverse().find((m) => m.role === "user");
     const prompt = extractTextContent(lastUser?.content);
     const allContent = body.messages.map((m) => extractTextContent(m.content)).join("\n");
-    let plan = classifyL0({ prompt: allContent, app_id: body.app_id, local_only: body.local_only });
+    stage("privacy");
+    const signals = detectL0(allContent);
+    stage("planner");
+    let plan = classifyL0({ prompt: allContent, app_id: body.app_id, local_only: body.local_only }, signals);
     const l1 = classifyL1(plan, prompt, body.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
+    path = plan.path;
+    privacy = plan.privacy;
+    stage("router");
+
+    // Tool receipt contract: when the request carries assistant tool_calls, every tool result must reference one of those ids.
+    const knownToolCallIds = new Set<string>();
+    for (const m of body.messages) {
+      if (m.role === "assistant" && Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) knownToolCallIds.add(String(tc.id));
+    }
+    if (knownToolCallIds.size > 0) {
+      for (const m of body.messages) {
+        if (m.role === "tool" && !knownToolCallIds.has(String(m.tool_call_id))) {
+          traceError = "tool_call_id_mismatch";
+          return c.json({ error: { message: `tool result references unknown tool_call_id "${m.tool_call_id}"`, type: "invalid_request_error", code: traceError } }, 400);
+        }
+      }
+    }
 
     // Cloud routing resolution and privacy hard-guard (before cache).
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
@@ -455,27 +484,36 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
-    // Semantic cache lookup (non-stream, not redacted).
+    // Exact cache lookup only; privacy bypass precedes cache access.
     const hasTools = (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice !== undefined || body.messages.some((m) => m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
     const tuningPick = paramTuner.selectVariant(tunerRequestSeq++);
     const effectiveTemp = body.temperature ?? tuningPick.variant.params.temperature;
     const effectiveTopP = body.top_p ?? tuningPick.variant.params.top_p;
     const effectiveMaxTokens = body.max_tokens === undefined && body.max_completion_tokens === undefined ? tuningPick.variant.params.max_tokens : body.max_tokens;
-    const cacheKey = JSON.stringify({ m: resolvedModel, t: effectiveTemp, msgs: body.messages, target: isCloudRequest && cloudRes.kind === "ready" ? `cloud:${cloudRes.target.provider}` : "local" });
-    let cacheHit = false;
-    if (!body.stream && !hasTools && plan.privacy !== "redact" && lastUser) {
-      const hit = cache.get(cacheKey);
-      if (hit.hit) {
-        c.header("X-Rora-Cache", "HIT");
-        recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": "HIT", "http.status_code": 200 }, performance.now() - t0);
-        if (idemKey) idem.set(idemKey, hit.value);
-        return c.json(hit.value);
+    const useSemantic =
+      Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
+    const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
+    const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
+    const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
+    const generation = { model: resolvedModel, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
+    const eligible = !privateRequest && !hasTools && !body.stream && lastUser;
+    cacheStatus = privateRequest ? "BYPASS_PRIVACY" : eligible ? "MISS" : "BYPASS";
+    if (eligible) stage("cache");
+    const cacheKey = eligible ? canonicalCacheKey({
+      effectiveProvider: providerLabel, effectiveModel: resolvedModel, privacyMode: plan.privacy
+    }, { ...generation, messages:body.messages, app_id:body.app_id, user:body.user, sessionId }) : null;
+    const id = c.req.header("idempotency-key");
+    const idemKey = cacheKey && id ? cacheKey+":"+id : null;
+    if (cacheKey) {
+      const replay = idemKey ? idem.get(idemKey) : null;
+      const hit = replay ?? cache.get(cacheKey).value;
+      if (hit != null) {
+        cacheStatus = "HIT";
+        if (replay != null) c.header("X-Rora-Idempotent-Replay","true");
+        if (idemKey) idem.set(idemKey,hit);
+        return c.json(explain ? {...hit,rora_plan:plan} : hit);
       }
-      cacheHit = false;
-    } else if (!body.stream && hasTools) {
-      c.header("X-Rora-Cache", "BYPASS");
-    } else if (!body.stream) {
-      c.header("X-Rora-Cache", "BYPASS");
     }
 
     const requestPlaceholders: Record<string, string> = {};
@@ -510,11 +548,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
-    const useSemantic =
-      Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
-    const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
-    const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
-    const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
+
 
     // Slow path: dynamic MCP tool filtering via bifrost (graceful fallback to []).
     if (plan.path === "slow") {
@@ -527,7 +561,8 @@ export function createApp(deps: AppDeps = {}): Hono {
 
     const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { model: resolvedModel, messages, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    const upstreamReq = { ...generation, messages };
+    stage("executor");
     if (!breaker.allow()) {
       const fbRes = await tryCloudFailover();
       if (fbRes) return fbRes;
@@ -543,13 +578,13 @@ export function createApp(deps: AppDeps = {}): Hono {
           const fbCompletion = await createCloudEngine(fb).chat({ ...upstreamReq, model: fb.model }, fbAbort.signal);
           fbBreaker.recordSuccess();
           c.header("X-Rora-Failover", `${fb.provider}/${fb.model}`);
-          c.header("X-Rora-Cache", "BYPASS");
+          if (!privateRequest) cacheStatus = "BYPASS";
           if (explain) {
             c.header("X-Rora-Model", fb.model);
             c.header("X-Rora-Provider", fb.provider);
           }
           recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
-          if (idemKey) idem.set(idemKey, fbCompletion);
+
           const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
           return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
         } catch (fbErr) {
@@ -573,17 +608,39 @@ export function createApp(deps: AppDeps = {}): Hono {
           streamHeaders["X-Rora-Model"] = resolvedModel;
           streamHeaders["X-Rora-Provider"] = providerLabel;
         }
-        return new Response(up.body, { status: 200, headers: streamHeaders });
+        const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
+        rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
+        const src = up.body as unknown as ReadableStream<Uint8Array>;
+        let closed = false;
+        const reader = src.getReader();
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(ctrl) {
+            const chunk = await reader.read();
+            if (closed) return;
+            if (chunk.done) {
+              rec.stream_complete_ms = performance.now() - t0;
+              ctrl.close();
+            } else {
+              ctrl.enqueue(chunk.value);
+            }
+          },
+          async cancel(reason) {
+            closed = true;
+            await reader.cancel(reason);
+          },
+        });
+        return new Response(stream, { status: 200, headers: streamHeaders });
       }
       const completion = await selectedEngine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
-      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheHit ? "HIT" : "MISS", "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
+      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
       const fallback = deps.fallbackEngine;
       let final = completion;
-      if (!body.stream && verifyMode === "deterministic" && fallback) {
+      stage("verifier");
+      if (!hasTools && !body.stream && verifyMode === "deterministic" && fallback) {
         const cascade = await executeWithCascade(
           async () => completion.choices?.[0]?.message?.content ?? "",
           async (reason) => {
@@ -594,9 +651,8 @@ export function createApp(deps: AppDeps = {}): Hono {
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
-      if (!body.stream && !hasTools && lastUser && plan.privacy !== "redact") cache.set(cacheKey, final);
-      if (idemKey) idem.set(idemKey, final);
-      if (!body.stream && !cacheHit) c.header("X-Rora-Cache", "MISS");
+    if (cacheKey) cache.set(cacheKey, final);
+    if (idemKey) idem.set(idemKey,final);
       if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
       if (explain) {
         c.header("X-Rora-Path", plan.path);
@@ -620,6 +676,22 @@ export function createApp(deps: AppDeps = {}): Hono {
       const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
       return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
     }
+    };
+    const response = await handle();
+    const last = active;
+    stage("telemetry");
+    if (!response.ok) last.status = "fail";
+    response.headers.set("X-Rora-Trace-Id",traceId);
+    response.headers.set("X-Rora-Cache",cacheStatus);
+    if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      const rec = recordTrace("",path,privacy,performance.now()-t0,response.ok ? null : (traceError ?? "HTTP "+response.status),steps);
+      rec.trace_id = traceId;
+      rec.cache_status = cacheStatus;
+      rec.latency_ms = performance.now()-t0;
+    }
+    active.status = "ok";
+    active.ms = performance.now()-since;
+    return response;
   });
 
   app.post("/v1/responses", async (c) => {
