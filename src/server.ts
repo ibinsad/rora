@@ -10,6 +10,7 @@ import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
+import { ModelInventory } from "./core/3-router/model-inventory";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
@@ -286,7 +287,10 @@ export function createApp(deps: AppDeps = {}): Hono {
   };
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner }));
+  const inventory = new ModelInventory({});
+  inventory.start();
+
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner, routing: { recommendations: () => inventory.recommendations(), apply: (id) => inventory.apply(id), dismiss: (id) => inventory.dismiss(id) } }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
@@ -871,12 +875,20 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
+    let routingRecommendations: unknown[] = [];
+    try {
+      routingRecommendations = await inventory.recommendations();
+    } catch {
+      /* keep empty on discovery failure */
+    }
+
     return c.json({
       service: "rora",
       version: "0.1.0-pre-alpha",
       uptime_s,
       started_at: new Date(STARTED_AT).toISOString(),
       components,
+      routing_recommendations: routingRecommendations,
     });
   });
 

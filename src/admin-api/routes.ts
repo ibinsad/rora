@@ -47,6 +47,7 @@ export interface AdminDeps {
   snapshotsDir?: string;
   telemetry?: TelemetryExporter;
   paramTuner?: ParamAutoTuner;
+  routing?: { recommendations(): Promise<unknown[]>; apply(id: string): Promise<unknown | null>; dismiss(id: string): void };
 }
 
 export function createAdminRoutes(deps: AdminDeps): Hono {
@@ -204,6 +205,24 @@ export function createAdminRoutes(deps: AdminDeps): Hono {
     const restored = snapStore.list().find((s) => s.id === c.req.param("id"));
     if (!restored) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
     return c.json({ restored });
+  });
+
+  app.get("/routing/recommendations", async (c) => {
+    if (!deps.routing) return c.json({ recommendations: [] });
+    return c.json({ recommendations: await deps.routing.recommendations() });
+  });
+
+  app.post("/routing/recommendations/:id/apply", async (c) => {
+    if (!deps.routing) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
+    const applied = await deps.routing.apply(c.req.param("id"));
+    if (!applied) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
+    return c.json({ applied });
+  });
+
+  app.post("/routing/recommendations/:id/dismiss", (c) => {
+    if (!deps.routing) return c.json({ error: { message: "not_found", type: "invalid_request_error", code: "not_found" } }, 404);
+    deps.routing.dismiss(c.req.param("id"));
+    return c.json({ dismissed: c.req.param("id") });
   });
 
   return app;

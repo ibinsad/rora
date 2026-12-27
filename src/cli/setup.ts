@@ -3,6 +3,8 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSyn
 import { cpus, totalmem } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { GpuGuard } from "../core/3-router/gpu-guard";
+import { ModelInventory, defaultRoutingConfig, loadRoutingConfig, saveRoutingConfigAtomic, type Recommendation, type SystemScan } from "../core/3-router/model-inventory";
 
 export type LocalBackendKind = "ollama" | "lmstudio" | "seppia" | "strata" | "basalt" | "vllm";
 
@@ -76,6 +78,12 @@ export interface SetupResult {
   cloudProviders: string[];
   createdDirs: string[];
   nextCommand: string;
+  routingPath: string | null;
+  gpu: { state: string; utilPct: number | null; vramUsedMb: number | null; vramTotalMb: number | null };
+  lmStudioLoaded: string[];
+  omnirouteModels: number;
+  omnirouteFree: number;
+  recommendations: Recommendation[];
 }
 
 export interface RestoreResult {
@@ -817,6 +825,40 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   });
   writeFileSync(modelProfilesPath, yamlContent, "utf8");
 
+  // v0.6: system discovery (GPU, LM Studio loaded, OmniRoute models, provider keys SET/MISSING) + routing.yaml proposal.
+  const inv = new ModelInventory({ dataDir: dir, env: envSource, timeoutMs });
+  const scan = await inv.scan();
+  const routingPath = join(configDir, "routing.yaml");
+  let routingCfg = existsSync(routingPath) ? loadRoutingConfig(routingPath) : defaultRoutingConfig();
+  let routingWritten: string | null = null;
+  if (interactive) {
+    console.log("v0.6 system discovery:");
+    console.log(`  GPU: ${scan.gpu.state}${scan.gpu.utilPct != null ? ` util=${scan.gpu.utilPct}%` : ""}${scan.gpu.vramUsedMb != null && scan.gpu.vramTotalMb != null ? ` vram=${scan.gpu.vramUsedMb}/${scan.gpu.vramTotalMb}MB` : ""}`);
+    console.log(`  LM Studio loaded: ${scan.lmStudioLoaded.length > 0 ? scan.lmStudioLoaded.join(", ") : "(none)"}`);
+    console.log(`  OmniRoute models: ${scan.omniroute.length} (${scan.omniroute.filter((m) => m.free).length} free)`);
+    const setP = scan.providers.filter((p) => p.set).map((p) => p.name);
+    const missP = scan.providers.filter((p) => !p.set).map((p) => p.name);
+    console.log(`  Provider keys: SET ${setP.length > 0 ? setP.join(", ") : "(none)"} / MISSING ${missP.join(", ")}`);
+    const aEffort = (await createInterface({ input: process.stdin, output: process.stdout }).question(`Principal default effort (low/medium/high) [${routingCfg.tiers.principal.default_effort}]: `)).trim().toLowerCase();
+    if (aEffort === "low" || aEffort === "medium" || aEffort === "high") routingCfg.tiers.principal.default_effort = aEffort;
+    const aLowCost = (await createInterface({ input: process.stdin, output: process.stdout }).question("Enable low_cost tier? (y/n) [n]: ")).trim().toLowerCase();
+    routingCfg.tiers.low_cost.enabled = aLowCost === "y" || aLowCost === "yes";
+    if (routingCfg.tiers.low_cost.enabled) {
+      const aBudget = (await createInterface({ input: process.stdin, output: process.stdout }).question(`low_cost daily budget USD [${routingCfg.tiers.low_cost.daily_budget_usd}]: `)).trim();
+      if (aBudget) routingCfg.tiers.low_cost.daily_budget_usd = parseBoundedNumber(aBudget, routingCfg.tiers.low_cost.daily_budget_usd, 0.5, 100);
+    }
+    const aConfirm = (await createInterface({ input: process.stdin, output: process.stdout }).question(`Write config/routing.yaml with the proposal? (Enter=write, anything else=skip): `)).trim();
+    if (aConfirm === "") {
+      saveRoutingConfigAtomic(routingPath, routingCfg);
+      routingWritten = routingPath;
+    }
+  } else {
+    saveRoutingConfigAtomic(routingPath, routingCfg);
+    routingWritten = routingPath;
+  }
+  const recommendations = await inv.recommendations();
+  await inv.stop();
+
   const result: SetupResult = {
     ok: true,
     envPath,
@@ -827,6 +869,12 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
     cloudProviders,
     createdDirs,
     nextCommand: "bun run up",
+    routingPath: routingWritten,
+    gpu: { state: scan.gpu.state, utilPct: scan.gpu.utilPct, vramUsedMb: scan.gpu.vramUsedMb, vramTotalMb: scan.gpu.vramTotalMb },
+    lmStudioLoaded: scan.lmStudioLoaded,
+    omnirouteModels: scan.omniroute.length,
+    omnirouteFree: scan.omniroute.filter((m) => m.free).length,
+    recommendations,
   };
 
   if (options.json) {
@@ -847,8 +895,70 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
       console.log("  Warning: port 8080 conflict between local LLM (Strata/Basalt) and Bifrost MCP — move Bifrost to :8085.");
     }
     if (cloudProviders.length > 0) console.log(`  Cloud keys in env: ${cloudProviders.join(", ")}`);
+    console.log(`  GPU: ${result.gpu.state}${result.gpu.utilPct != null ? ` util=${result.gpu.utilPct}%` : ""}`);
+    if (result.lmStudioLoaded.length > 0) console.log(`  LM Studio loaded: ${result.lmStudioLoaded.join(", ")}`);
+    if (result.omnirouteModels > 0) console.log(`  OmniRoute models: ${result.omnirouteModels} (${result.omnirouteFree} free)`);
+    if (result.routingPath) console.log(`  Routing config: ${result.routingPath}`);
+    if (result.recommendations.length > 0) console.log(`  Pending recommendations: ${result.recommendations.length} (rora setup --review)`);
     console.log(`  Next step: ${result.nextCommand}`);
   }
 
   return result;
+}
+
+export interface RescanResult {
+  recommendations: Recommendation[];
+  scan: SystemScan;
+}
+
+export async function runRescan(options: SetupOptions = {}): Promise<RescanResult> {
+  const dir = resolve(options.dir ?? process.cwd());
+  const inv = new ModelInventory({ dataDir: dir, env: options.env ?? process.env, timeoutMs: options.timeoutMs ?? 1500 });
+  const recommendations = await inv.recommendations();
+  const scan = await inv.scan();
+  await inv.stop();
+  if (options.json) {
+    console.log(JSON.stringify({ recommendations, scan }, null, 2));
+  } else if (recommendations.length === 0) {
+    console.log("No pending routing recommendations.");
+  } else {
+    console.log(`Pending routing recommendations (${recommendations.length}):`);
+    for (const r of recommendations) {
+      console.log(`  [${r.id}] ${r.tier}: ${r.reason}${r.model ? ` -> ${r.model}` : ""}`);
+    }
+    console.log("Apply with: rora setup --review");
+  }
+  return { recommendations, scan };
+}
+
+export async function runReview(options: SetupOptions = {}): Promise<RescanResult> {
+  const dir = resolve(options.dir ?? process.cwd());
+  const inv = new ModelInventory({ dataDir: dir, env: options.env ?? process.env, timeoutMs: options.timeoutMs ?? 1500 });
+  const recommendations = await inv.recommendations();
+  const scan = await inv.scan();
+  if (recommendations.length === 0) {
+    console.log("No pending routing recommendations.");
+    await inv.stop();
+    return { recommendations, scan };
+  }
+  const interactive = !options.yes && !options.json && Boolean(process.stdin.isTTY);
+  for (const r of recommendations) {
+    console.log(`[${r.id}] ${r.tier}: ${r.reason}${r.model ? ` -> ${r.model}` : ""}`);
+    if (!interactive) continue;
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const ans = (await rl.question("Apply? (Enter=apply, d=dismiss, s=skip): ")).trim().toLowerCase();
+      if (ans === "d") {
+        inv.dismiss(r.id);
+        console.log("Dismissed.");
+      } else if (ans !== "s") {
+        const applied = await inv.apply(r.id);
+        console.log(applied ? `Applied ${applied.id}.` : "Not applied.");
+      }
+    } finally {
+      rl.close();
+    }
+  }
+  await inv.stop();
+  return { recommendations, scan };
 }
