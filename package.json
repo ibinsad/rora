@@ -1,23 +1,16 @@
 {
   "name": "rora",
-  "version": "0.3.0",
-  "description": "Self-hosted, local-first OpenAI-compatible AI gateway for coding agents and local LLMs.",
+  "version": "0.5.0",
+  "description": "Local AI gateway with tool_call_id stream-aware registry, cache isolation, and benchmarked overhead.",
+  "main": "src/index.ts",
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
-    "setup": "bun run src/cli/index.ts setup",
-    "connect": "bun run src/cli/index.ts connect",
-    "up": "bun run src/cli/index.ts up",
-    "plan": "bun run src/cli/index.ts plan",
-    "dev": "bun run src/server.ts",
-    "start": "bun run src/server.ts",
-    "worker": "bun run src/worker.ts",
     "typecheck": "tsc --noEmit",
-    "eval:routing": "bun run evals/routing-bench.ts",
-    "eval:chaos": "bun run evals/chaos-resilience.ts",
-    "eval:prompts": "bun run evals/prompt-regression.ts",
+    "test": "bun test",
+    "verify:all": "bun run typecheck && bun test && bun run eval:routing && bun run eval:chaos && bun run eval:prompts && bun run smoke:e2e && bun run src/cli/index.ts doctor",
     "smoke:e2e": "bun run scripts/smoke-e2e.ts",
-    "verify:all": "bun run typecheck && bun test && bun run eval:routing && bun run eval:chaos && bun run eval:prompts && bun run smoke:e2e && bun run src/cli/index.ts doctor"
+    "smoke:all": "bun run verify:all"
   },
   "bin": { "rora": "src/cli/index.ts" },
   "dependencies": {
