@@ -14,6 +14,7 @@ function canonicalize(value: unknown): unknown {
 export interface ExactCacheScope {
   effectiveProvider: string;
   effectiveModel: string;
+  effectiveEffort?: string | null;
   privacyMode: string;
 }
 

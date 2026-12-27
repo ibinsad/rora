@@ -11,6 +11,8 @@ import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } fr
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
+import { resolveTierSynchronous, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
+import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
@@ -162,6 +164,7 @@ export interface AppDeps {
   snapshotsDir?: string;
   telemetry?: TelemetryExporter;
   paramTuner?: ParamAutoTuner;
+  gpuGuard?: GpuGuard;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -286,6 +289,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     lora_adapter: null,
   };
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
+  const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
 
   const inventory = new ModelInventory({});
   inventory.start();
@@ -448,10 +452,35 @@ export function createApp(deps: AppDeps = {}): Hono {
 
     // Cloud routing resolution and privacy hard-guard (before cache).
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
+    // TierRouter synchronous resolution (zero I/O warm path).
+    const gpuGuardState: GpuState = gpuGuard.getSnapshot().state;
+    const tierResolve = resolveTierSynchronous(
+      body.model,
+      { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
+      gpuGuardState,
+      {
+        explicitEffort: body.reasoning_effort as "low" | "medium" | "high" | "none" | undefined,
+        forceTier: undefined,
+        allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true",
+        privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy),
+      }
+    );
+
+    // Privacy hard-guard (before cache).
+    if (tierResolve.privacyGuard === "blocked_local_only") {
+      return c.json({ error: { message: "Privacy local_only: cloud sends blocked", type: "invalid_request_error", code: "privacy_local_only" } }, 400);
+    }
+    if (tierResolve.privacyGuard === "blocked_gpu_busy") {
+      return c.json({ error: { message: "GpuGuard BUSY with local_only privacy", type: "upstream_error", code: "local_only_gpu_busy" } }, 503);
+    }
+
+    // Cloud routing resolution (only when no alias/tier override from router).
     const cloudRes = resolveCloudTarget(body.model);
     let privacyFallbackLocal = false;
     let isCloudRequest = false;
-    let resolvedModel = resolveUpstreamModel(body.model, plan.path);
+    let resolvedModel = tierResolve.selectedModel ?? resolveUpstreamModel(body.model, plan.path);
+    const effectiveEffort = tierResolve.effectiveEffort ?? body.reasoning_effort ?? null;
+    const routeReason = tierResolve.routeReason;
     if (cloudRes.kind !== "none") {
       if (plan.privacy === "redact" || body.local_only) {
         privacyFallbackLocal = true;
@@ -498,11 +527,17 @@ export function createApp(deps: AppDeps = {}): Hono {
     const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
     const generation = { model: resolvedModel, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
     const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
+    // Inject tier routing headers
+    if (explain) {
+      c.header("X-Rora-Tier", tierResolve.tier);
+      c.header("X-Rora-Route-Reason", routeReason);
+      c.header("X-Rora-Effort", effectiveEffort ?? "");
+    }
     const eligible = !privateRequest && !hasTools && !body.stream && lastUser;
     cacheStatus = privateRequest ? "BYPASS_PRIVACY" : eligible ? "MISS" : "BYPASS";
     if (eligible) stage("cache");
     const cacheKey = eligible ? canonicalCacheKey({
-      effectiveProvider: providerLabel, effectiveModel: resolvedModel, privacyMode: plan.privacy
+      effectiveProvider: providerLabel, effectiveModel: resolvedModel, effectiveEffort: effectiveEffort ?? undefined, privacyMode: plan.privacy
     }, { ...generation, messages:body.messages, app_id:body.app_id, user:body.user, sessionId }) : null;
     const id = c.req.header("idempotency-key");
     const idemKey = cacheKey && id ? cacheKey+":"+id : null;
@@ -788,7 +823,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
     const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
     const roraHeaders: Record<string, string> = {};
-    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache"]) {
+    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort"]) {
       const v = up.headers.get(h);
       if (v) roraHeaders[h] = v;
     }
