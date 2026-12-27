@@ -1,5 +1,5 @@
 /**
- * GpuGuard — read-only nvidia-smi poller for the v0.6 router (Blocco 1).
+ * GpuGuard — read-only nvidia-smi poller for the v0.6 router (Blocco 1 + Blocco 4).
  *
  * Contract:
  * - Async poller with in-flight mutex, .unref() timer, .stop() teardown.
@@ -9,6 +9,9 @@
  * - Hysteresis: external compute proc > threshold => BUSY in 1 sample; util/vram/temp thresholds
  *   need 2 consecutive samples; BUSY -> IDLE needs 3 consecutive clean samples.
  * - Error/timeout/missing nvidia-smi => UNKNOWN, never crash.
+ * - Blocco 4: monotonicMs timestamp (performance.now, never Date.now) + ttlMs with
+ *   isStale/effectiveState/staleReason computed synchronously at read time.
+ *   nowFn and ttlMs are injectable for deterministic tests (no sleep).
  */
 
 export type GpuState = "IDLE" | "BUSY" | "UNKNOWN";
@@ -19,7 +22,7 @@ export interface GpuComputeProc {
   usedMemoryMb: number | null;
 }
 
-export interface GpuSnapshot {
+export interface GpuSnapshotCore {
   state: GpuState;
   gpuIndex: string | null;
   utilPct: number | null;
@@ -30,7 +33,17 @@ export interface GpuSnapshot {
   externalComputeProcs: GpuComputeProc[];
   reason: string;
   updatedAt: number;
+  monotonicMs: number | null;
   localAllowed: boolean;
+}
+
+export interface GpuSnapshot extends GpuSnapshotCore {
+  /** true solo quando monotonicMs !== null e (nowFn() - monotonicMs) > ttlMs. */
+  isStale: boolean;
+  /** "UNKNOWN" se isStale, altrimenti lo stato campionato. */
+  effectiveState: GpuState;
+  /** "gpu_stale" | "gpu_unknown" | null */
+  staleReason: "gpu_stale" | "gpu_unknown" | null;
 }
 
 export type GpuRunner = (kind: "gpu" | "apps") => Promise<string>;
@@ -43,6 +56,10 @@ export interface GpuGuardConfig {
   unknownPolicy?: "allow_local" | "fallback_free";
   intervalMs?: number;
   cmdTimeoutMs?: number;
+  /** TTL dello snapshot in ms (default = 3 * intervalMs, validato > 0). */
+  ttlMs?: number;
+  /** Clock monotono iniettabile (default = () => performance.now()). */
+  nowFn?: () => number;
 }
 
 const DEFAULT_WHITELIST = ["lm studio", "lms", "llama-server", "ollama", "ollama_llama_server"];
@@ -61,9 +78,19 @@ function basename(name: string): string {
 }
 
 export class GpuGuard {
-  private readonly cfg: Required<Omit<GpuGuardConfig, "allowedProcs">> & { allowedProcs: string[] };
+  private readonly cfg: {
+    gpuIndex: string;
+    busyUtilPct: number;
+    extProcMb: number;
+    allowedProcs: string[];
+    unknownPolicy: "allow_local" | "fallback_free";
+    intervalMs: number;
+    cmdTimeoutMs: number;
+    ttlMs: number;
+  };
+  private readonly nowFn: () => number;
   private readonly runner: GpuRunner;
-  private readonly snap: GpuSnapshot;
+  private readonly snap: GpuSnapshotCore;
   private busyStreak = 0;
   private idleStreak = 0;
   private latchedUnknown = false;
@@ -72,6 +99,9 @@ export class GpuGuard {
 
   constructor(config: GpuGuardConfig = {}, runner: GpuRunner = defaultRunner) {
     const env = process.env;
+    const intervalMs = config.intervalMs ?? num(env.RORA_RESCAN_INTERVAL_MS ?? "") ?? 2500;
+    const rawTtl = config.ttlMs ?? num(env.RORA_GPU_GUARD_TTL_MS ?? "") ?? 0;
+    const ttlMs = rawTtl > 0 ? rawTtl : 3 * intervalMs;
     this.cfg = {
       gpuIndex: config.gpuIndex ?? env.RORA_GPU_INDEX ?? "0",
       busyUtilPct: config.busyUtilPct ?? num(env.RORA_GPU_BUSY_UTIL_PCT ?? "") ?? 75,
@@ -80,9 +110,11 @@ export class GpuGuard {
         config.allowedProcs ??
         (env.RORA_GPU_ALLOWED_PROCS ? env.RORA_GPU_ALLOWED_PROCS.split(",").map((s) => s.trim().toLowerCase()) : DEFAULT_WHITELIST),
       unknownPolicy: config.unknownPolicy ?? (env.RORA_GPU_UNKNOWN_POLICY === "fallback_free" ? "fallback_free" : "allow_local"),
-      intervalMs: config.intervalMs ?? num(env.RORA_RESCAN_INTERVAL_MS ?? "") ?? 2500,
+      intervalMs,
       cmdTimeoutMs: config.cmdTimeoutMs ?? 1500,
+      ttlMs,
     };
+    this.nowFn = config.nowFn ?? (() => performance.now());
     this.runner = runner;
     this.snap = {
       state: "UNKNOWN",
@@ -95,12 +127,22 @@ export class GpuGuard {
       externalComputeProcs: [],
       reason: "init",
       updatedAt: 0,
+      monotonicMs: null,
       localAllowed: false,
     };
   }
 
   getSnapshot(): GpuSnapshot {
-    return this.snap;
+    const s = this.snap;
+    const now = this.nowFn();
+    // elapsed=0 se now < monotonicMs (clock skew): mai stale per salti all'indietro.
+    const elapsed = s.monotonicMs === null ? 0 : Math.max(0, now - s.monotonicMs);
+    const isStale = s.monotonicMs !== null && elapsed > this.cfg.ttlMs;
+    const effectiveState: GpuState = isStale ? "UNKNOWN" : s.state;
+    let staleReason: GpuSnapshot["staleReason"] = null;
+    if (isStale) staleReason = "gpu_stale";
+    else if (s.monotonicMs === null || s.state === "UNKNOWN") staleReason = "gpu_unknown";
+    return { ...s, isStale, effectiveState, staleReason };
   }
 
   async poll(): Promise<void> {
@@ -112,6 +154,9 @@ export class GpuGuard {
     } catch {
       this.markUnknown("poller_error");
     } finally {
+      // Ogni tentativo di poll aggiorna il clock monotono: se il daemon si
+      // blocca (nessun poll per ttlMs) lo snapshot diventa stale.
+      this.snap.monotonicMs = this.nowFn();
       this.inFlight = false;
     }
   }

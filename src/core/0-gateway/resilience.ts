@@ -2,7 +2,6 @@
  * Gateway resilience primitives: timeout wrapper, request abort signal and
  * a lightweight in-memory circuit breaker.
  */
-
 export async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -20,17 +19,19 @@ export interface RequestAbort {
   dispose(): void;
 }
 
-/** Combines the client signal with a hard wall-time cap for one request. */
+/**
+ * Combines the client signal with a hard wall-time cap for one request.
+ */
 export function createRequestAbortSignal(clientSignal: AbortSignal | undefined, maxWallTimeMs: number): RequestAbort {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), maxWallTimeMs);
   const onClient = () => controller.abort();
-  clientSignal?.addEventListener("abort", onClient, { once: true });
+  clientSignal?.addEventListener('abort', onClient, { once: true });
   return {
     signal: controller.signal,
     dispose() {
       clearTimeout(timer);
-      clientSignal?.removeEventListener("abort", onClient);
+      clientSignal?.removeEventListener('abort', onClient);
     },
   };
 }
@@ -70,5 +71,44 @@ export class CircuitBreaker {
       this.state = "open";
       this.openedAt = Date.now();
     }
+  }
+}
+
+/**
+ * Validates a URL for local_only egress policy.
+ * Throws 503 if invalid, with reason "local_only_egress_blocked".
+ * 
+ * Rules:
+ * - Only http:// or https:// protocols allowed
+ * - No credentials (url.username === "" && url.password === "")
+ * - Hostname must be normalized lowercase in: "127.0.0.1", "localhost", "::1", "[::1]"
+ * - No public IPs, domains, or LAN IPs
+ * 
+ * @param rawUrl - The URL string to validate
+ * @throws Error("local_only_egress_blocked") if invalid
+ */
+export function assertLoopbackUrl(rawUrl: string): void {
+  try {
+    const url = new URL(rawUrl);
+    
+    // Protocol check
+    const protocol = url.protocol.toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") {
+      throw new Error("local_only_egress_blocked");
+    }
+    
+    // Credentials check
+    if (url.username !== "" || url.password !== "") {
+      throw new Error("local_only_egress_blocked");
+    }
+    
+    // Hostname check - normalize to lowercase
+    const hostname = url.hostname.toLowerCase();
+    const allowedHosts = ["127.0.0.1", "localhost", "::1", "[::1]"];
+    if (!allowedHosts.includes(hostname)) {
+      throw new Error("local_only_egress_blocked");
+    }
+  } catch {
+    throw new Error("local_only_egress_blocked");
   }
 }

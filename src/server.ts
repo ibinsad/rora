@@ -14,6 +14,8 @@ import { ModelInventory } from "./core/3-router/model-inventory";
 import { resolveTierSynchronous, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
 import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
+import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
+import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
@@ -165,6 +167,7 @@ export interface AppDeps {
   telemetry?: TelemetryExporter;
   paramTuner?: ParamAutoTuner;
   gpuGuard?: GpuGuard;
+  t1Guard?: T1ConcurrencyGuard;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -290,6 +293,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   };
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
   const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
+  const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
 
   const inventory = new ModelInventory({});
   inventory.start();
@@ -453,7 +457,10 @@ export function createApp(deps: AppDeps = {}): Hono {
     // Cloud routing resolution and privacy hard-guard (before cache).
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
     // TierRouter synchronous resolution (zero I/O warm path).
-    const gpuGuardState: GpuState = gpuGuard.getSnapshot().state;
+    const gpuSnap = gpuGuard.getSnapshot();
+    const gpuGuardState: GpuState = gpuSnap.effectiveState ?? gpuSnap.state;
+    const gpuStale = gpuSnap.isStale === true;
+    const t1Saturated = t1Guard.isSaturated();
     const tierResolve = resolveTierSynchronous(
       body.model,
       { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
@@ -463,15 +470,53 @@ export function createApp(deps: AppDeps = {}): Hono {
         forceTier: undefined,
         allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true",
         privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy),
-      }
+      },
+      gpuStale,
+      t1Saturated,
     );
 
     // Privacy hard-guard (before cache).
+    if (tierResolve.blockReason) {
+      c.header("Retry-After", String(tierResolve.retryAfterSec ?? 5));
+      if (explain) {
+        c.header("X-Rora-Tier", tierResolve.tier);
+        c.header("X-Rora-Route-Reason", tierResolve.routeReason);
+        c.header("X-Rora-Effort", tierResolve.effectiveEffort ?? "");
+      }
+      return c.json({ error: { message: `local_only blocked: ${tierResolve.blockReason}`, type: "upstream_error", code: tierResolve.blockReason } }, 503);
+    }
     if (tierResolve.privacyGuard === "blocked_local_only") {
       return c.json({ error: { message: "Privacy local_only: cloud sends blocked", type: "invalid_request_error", code: "privacy_local_only" } }, 400);
     }
     if (tierResolve.privacyGuard === "blocked_gpu_busy") {
       return c.json({ error: { message: "GpuGuard BUSY with local_only privacy", type: "upstream_error", code: "local_only_gpu_busy" } }, 503);
+    }
+
+    // T1 lease acquisition (anti-race, stesso tick sincrono dopo tierRouter.route()).
+    let t1Lease: T1Lease | null = null;
+    if (tierResolve.tier === "T1") {
+      t1Lease = t1Guard.tryAcquire();
+      if (!t1Lease) {
+        if (plan.privacy === "local_only") {
+          c.header("Retry-After", "2");
+          return c.json({ error: { message: "local_only blocked: local_only_t1_busy", type: "upstream_error", code: "local_only_t1_busy" } }, 503);
+        }
+        // traffico normale: scala a T2, header riflettono il tier reale.
+        tierResolve.tier = "T2";
+        tierResolve.routeReason = `${tierResolve.routeReason} → T1 lease unavailable, scale to T2`;
+      }
+    }
+
+    // Egress guard (difesa in profondità): upstream locale deve essere loopback per local_only.
+    if (plan.privacy === "local_only" || body.local_only) {
+      const localUpstream = (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim();
+      if (localUpstream.toLowerCase() !== "none") {
+        try {
+          assertLoopbackUrl(localUpstream);
+        } catch {
+          return c.json({ error: { message: "local_only blocked: local_only_egress_blocked", type: "upstream_error", code: "local_only_egress_blocked" } }, 503);
+        }
+      }
     }
 
     // Cloud routing resolution (only when no alias/tier override from router).

@@ -1,13 +1,21 @@
-/** TierRouteEngine — synchronous 4-tier router for v0.6 (Blocco 3).
+/**
+ * TierRouteEngine — synchronous 4-tier router for v0.6 (Blocco 3 + Blocco 4).
+ *
  * Zero I/O nel warm path: tutte le decisioni sono deterministiche,
  * prive di nvidia-smi/fetch/fs.readFileSync/parsing YAML.
- * Risoluzione modello + tier + effective_effort in < 1 ms.
+ * Risoluzione tier + effective_effort in < 1 ms. Il router decide SOLO
+ * tier, effort e guard: nessun placeholder modello (local-model/free-model).
+ *
+ * Gerarchia di precedenza (contratto Blocco 4):
+ *  1) Privacy local_only batte SEMPRE Effort, Path e Tier (mai cloud).
+ *  2) Pinned Principal (effort high/xhigh o path slow, NON local_only):
+ *     resta su T0, mai downgrade a T1.
+ *  3) Opportunistic T1: entra in T1 SOLO se GPU IDLE (stato effettivo,
+ *     quindi non BUSY/UNKNOWN/STALE) E !t1Saturated. Altrimenti bypass
+ *     istantaneo a T2 (o T0 secondo la logica esistente, mai T1).
  */
-import { z } from "zod";
 
 export type TierName = "T0" | "T1" | "T2" | "T3";
-
-const TIER_ORDER: TierName[] = ["T0", "T1", "T2", "T3"];
 
 const aliasMap: Record<string, TierName> = {
   "rora-principal": "T0",
@@ -26,7 +34,13 @@ const tierEffortDefaults: Record<TierName, string> = {
   T3: "low",
 };
 
-/** Output della risoluzione sincrona del tier. */
+/** Reason bloccanti per local_only (mappati dal server a 503 + Retry-After). */
+export type LocalOnlyBlockReason =
+  | "local_only_gpu_busy"
+  | "local_only_gpu_stale"
+  | "local_only_gpu_unknown"
+  | "local_only_t1_busy";
+
 export interface TierRouteResult {
   tier: TierName;
   selectedModel: string | null;
@@ -34,17 +48,16 @@ export interface TierRouteResult {
   routeReason: string;
   privacyGuard: "allowed" | "blocked_local_only" | "blocked_gpu_busy";
   fallbackReason?: string;
+  /** Popolato solo quando local_only è bloccato: reason esatta del 503. */
+  blockReason?: LocalOnlyBlockReason;
+  /** Retry-After in secondi consigliato per il 503 local_only. */
+  retryAfterSec?: number;
 }
 
-/** Opzioni per la risoluzione sincrona del tier */
 export interface TierResolveOpts {
-  /** Effort esplicito dal client (se undefined, si usa default per il tier) */
   explicitEffort?: "low" | "medium" | "high" | "none" | undefined;
-  /** Force a specific tier bypassing auto-detection */
   forceTier?: TierName | undefined;
-  /** Allow downgrade from T0 to lower tiers (requires X-Rora-Allow-Downgrade header) */
   allowDowngrade?: boolean;
-  /** Contesto privacy per la guardrail */
   privacy: "open" | "redact" | "local_only";
 }
 
@@ -53,11 +66,12 @@ export type GpuState = "IDLE" | "BUSY" | "UNKNOWN";
 
 /** Risolve il modello e il tier in modo sincrono, zero I/O.
  *
- * @param requestedModel modello richiesto dal client (può essere alias esplicito, "auto" o modello diretto)
- * @param plan piano di classificazione L0/L1 (include privacy, path, reasoning_effort)
- * @param gpuState stato GPU corrente da GpuGuard.getSnapshot().state
+ * @param requestedModel modello richiesto dal client (alias esplicito, "rora-auto" o modello diretto)
+ * @param plan piano di classificazione L0/L1 (path, privacy, reasoning_effort)
+ * @param gpuState stato GPU EFFETTIVO da GpuGuard.getSnapshot().effectiveState
  * @param opts opzioni aggiuntive
- * @returns oggetto con tier, modello selezionato, effort effective, motivo route, privacy guard status
+ * @param gpuStale true se lo snapshot GPU è stale (GpuGuard.isStale)
+ * @param t1Saturated true se il T1ConcurrencyGuard è saturo
  */
 export function resolveTierSynchronous(
   requestedModel: string | undefined,
@@ -67,7 +81,9 @@ export function resolveTierSynchronous(
     reasoning_effort?: string | null | undefined;
   },
   gpuState: GpuState,
-  opts: TierResolveOpts
+  opts: TierResolveOpts,
+  gpuStale?: boolean,
+  t1Saturated?: boolean,
 ): TierRouteResult {
   let tier: TierName;
   let modelId: string | null = null;
@@ -80,13 +96,12 @@ export function resolveTierSynchronous(
   // -----------------------------------------------------------------
   let workingModel = (requestedModel ?? "").trim();
 
-  // Alias espliciti
   if (aliasMap[workingModel]) {
     tier = aliasMap[workingModel];
+    routeReason = `alias ${workingModel} → ${tier}`;
     workingModel = "";
-    routeReason = `alias ${workingModel || requestedModel} → ${tier}`;
   } else if (workingModel === "rora-auto") {
-    // rora-auto: reasoning_effort "high"/"xhigh" OPPURE L1 path === "slow" → T0 principal
+    // rora-auto: reasoning_effort "high"/"xhigh" OPPURE L1 path "slow" → T0 principal
     // altrimenti (fast/medium) → worker chain T1→T2→T3
     const isHighEffort = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh";
     const l1Slow = plan.path === "slow";
@@ -107,39 +122,70 @@ export function resolveTierSynchronous(
   }
 
   // -----------------------------------------------------------------
-  // 2. Guardrail Privacy (valutato PRIMA di ogni failover)
+  // 2. Guardrail Privacy local_only (valutato PRIMA di ogni failover).
+  //    Privacy batte SEMPRE effort, path e tier: mai cloud, mai T0/T2/T3.
   // -----------------------------------------------------------------
   if (opts.privacy === "local_only") {
-    // Se privacy locale_only: VIOLATO qualsiasi invio cloud
+    // Ordine: BUSY → stale → UNKNOWN → t1 saturated → T1 locale.
     if (gpuState === "BUSY") {
-      routeReason = `privacy local_only + GpuGuard BUSY → 503 local_only_gpu_busy`;
       return {
-        tier: "T0",
+        tier: "T1",
         selectedModel: null,
         effectiveEffort: null,
-        routeReason,
+        routeReason: "privacy local_only + GPU BUSY → 503 local_only_gpu_busy",
         privacyGuard: "blocked_gpu_busy",
+        blockReason: "local_only_gpu_busy",
+        retryAfterSec: 5,
       };
     }
-    // GpuGuard non-BUSY → cloud comunque bloccato con privacy local_only
-    privacyGuard = "blocked_local_only";
-    routeReason = `privacy local_only, GPU state=${gpuState}, cloud blocked`;
+    if (gpuStale === true) {
+      return {
+        tier: "T1",
+        selectedModel: null,
+        effectiveEffort: null,
+        routeReason: "privacy local_only + GPU stale → 503 local_only_gpu_stale",
+        privacyGuard: "blocked_gpu_busy",
+        blockReason: "local_only_gpu_stale",
+        retryAfterSec: 5,
+      };
+    }
+    if (gpuState === "UNKNOWN") {
+      return {
+        tier: "T1",
+        selectedModel: null,
+        effectiveEffort: null,
+        routeReason: "privacy local_only + GPU UNKNOWN → 503 local_only_gpu_unknown",
+        privacyGuard: "blocked_gpu_busy",
+        blockReason: "local_only_gpu_unknown",
+        retryAfterSec: 5,
+      };
+    }
+    if (t1Saturated === true) {
+      return {
+        tier: "T1",
+        selectedModel: null,
+        effectiveEffort: null,
+        routeReason: "privacy local_only + T1 saturated → 503 local_only_t1_busy",
+        privacyGuard: "blocked_gpu_busy",
+        blockReason: "local_only_t1_busy",
+        retryAfterSec: 2,
+      };
+    }
+    // GPU IDLE e slot T1 disponibile → T1 locale (privacy batte effort/path/tier).
+    // La richiesta procede sul tier locale: mai T0/T2/T3 cloud.
     return {
       tier: "T1",
       selectedModel: null,
       effectiveEffort: null,
-      routeReason,
-      privacyGuard: "blocked_local_only",
+      routeReason: `privacy local_only, GPU IDLE → T1 local (cloud never used)`,
+      privacyGuard: "allowed",
     };
   }
 
   // -----------------------------------------------------------------
   // 3. Matrice 4 Tier — risoluzione sincrona.
-  // selectedModel resta null nei casi auto/alias/tier: la risoluzione
-  // concreta del modello resta alla pipeline esistente (resolveUpstreamModel
-  // + binding routing.yaml via ModelInventory), in zero-I/O qui si decide
-  // solo tier + effort + guard. Solo il pass-through esplicito trasporta
-  // l'id modello richiesto dal client.
+  // selectedModel resta null nei casi auto/alias: la risoluzione concreta
+  // resta alla pipeline esistente; qui si decide solo tier+effort+guard.
   // -----------------------------------------------------------------
   if (tier === "T0") {
     if (modelId) {
@@ -147,13 +193,13 @@ export function resolveTierSynchronous(
       routeReason = `T0 principal: model=${modelId}, effort=${effectiveEffort ?? "none"}`;
       return { tier: "T0", selectedModel: modelId, effectiveEffort, routeReason, privacyGuard };
     }
-    // Auto-downgrade T0 -> T1 solo se il client NON ha richiesto un effort
-    // esplicito high/xhigh: la richiesta di qualita' e' un pin su T0 principal
-    // (evita il conflitto "high effort -> T0" vs "GPU IDLE -> downgrade T1").
-    const pinnedPrincipal = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh";
-    if (gpuState === "IDLE" && !pinnedPrincipal) {
+    // Auto-downgrade T0 -> T1 solo se il client NON ha richiesto effort
+    // high/xhigh e non è path slow: la richiesta di qualità è un pin su T0.
+    // T1 richiede comunque GPU effettiva IDLE e !t1Saturated.
+    const pinnedPrincipal = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh" || plan.path === "slow";
+    if (gpuState === "IDLE" && !gpuStale && !t1Saturated && !pinnedPrincipal) {
       effectiveEffort = tierEffortDefaults["T1"];
-      routeReason = `T0 auto downgrade → T1 local_gpu (GPU IDLE, no explicit high effort)`;
+      routeReason = "T0 auto downgrade → T1 local_gpu (GPU IDLE, no explicit high effort)";
       return { tier: "T1", selectedModel: null, effectiveEffort, routeReason, privacyGuard };
     }
     effectiveEffort = normalizeEffort(plan.reasoning_effort, tier, opts.explicitEffort);
@@ -162,20 +208,21 @@ export function resolveTierSynchronous(
   }
 
   if (tier === "T1") {
-    if (gpuState !== "BUSY") {
+    // FIX CORTO CIRCUITO BLOCCO 3: T1 solo con stato effettivo IDLE
+    // (NON BUSY, NON UNKNOWN, NON stale) e guard non saturo.
+    if (gpuState === "IDLE" && !gpuStale && !t1Saturated) {
       effectiveEffort = normalizeEffort(plan.reasoning_effort, tier, opts.explicitEffort);
       routeReason = `T1 local_gpu: LM Studio loaded, GPU ${gpuState}`;
       return { tier: "T1", selectedModel: null, effectiveEffort, routeReason, privacyGuard };
     }
+    // Bypass istantaneo: mai T1 con stato non IDLE.
     tier = "T2";
-    routeReason = `T1 local_gpu: GPU not IDLE → fallback T2 free`;
+    routeReason = `T1 local_gpu: GPU effective ${gpuState}${gpuStale ? " (stale)" : ""} → fallback T2 free`;
   }
 
   if (tier === "T2") {
     effectiveEffort = normalizeEffort(plan.reasoning_effort, tier, opts.explicitEffort);
-    routeReason = gpuState === "BUSY"
-      ? `T2 free: GpuGuard BUSY → instant bypass, effort=${effectiveEffort ?? "none"}`
-      : `T2 free: GPU state=${gpuState}, effort=${effectiveEffort ?? "none"}`;
+    routeReason = `T2 free: GPU state=${gpuState}, effort=${effectiveEffort ?? "none"}`;
     return { tier: "T2", selectedModel: null, effectiveEffort, routeReason, privacyGuard };
   }
 
@@ -191,29 +238,21 @@ export function resolveTierSynchronous(
 }
 
 /** Normalizza l'effort di reasoning in base al tier e alle opzioni.
- * Su principal: se il client non invia reasoning_effort → default_effort ("medium").
- * Se il client invia "high"/"xhigh"/"low"/"none" → preserva il valore richiesto.
+ * Su principal: se il client non invia reasoning_effort → default ("medium").
+ * Valori "low"/"medium"/"high"/"none" preservati; "xhigh" → default (non
+ * supportato dai provider come valore finale).
  * Su altri tier: rimuove reasoning_effort (0 errori 400 su provider non-reasoning).
  */
 function normalizeEffort(
   clientEffort: string | null | undefined,
   tier: TierName,
-  explicitEffort?: "low" | "medium" | "high" | "none"
+  explicitEffort?: "low" | "medium" | "high" | "none",
 ): string | null {
-  const effort =
-    explicitEffort ??
-    clientEffort ??
-    undefined;
-
+  const effort = explicitEffort ?? clientEffort ?? undefined;
   if (tier === "T0") {
-    if (!effort) {
-      return tierEffortDefaults[tier];
-    }
-    if (effort === "low" || effort === "medium" || effort === "high" || effort === "none") {
-      return effort;
-    }
+    if (!effort) return tierEffortDefaults[tier];
+    if (effort === "low" || effort === "medium" || effort === "high" || effort === "none") return effort;
     return tierEffortDefaults[tier];
   }
-  // Altri tier: rimuovere reasoning_effort
   return null;
 }

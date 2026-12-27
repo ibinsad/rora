@@ -66,9 +66,12 @@ describe("resolveTierSynchronous", () => {
     expect(r.selectedModel).toBeNull();
   });
 
-  test("privacy local_only with GPU IDLE blocks cloud sends", () => {
+  test("privacy local_only with GPU IDLE proceeds to T1 (local) — cloud never used", () => {
     const r = resolve("rora-auto", { ...openPlan, privacy: "local_only" }, "IDLE", { privacy: "local_only" });
-    expect(r.privacyGuard).toBe("blocked_local_only");
+    expect(r.tier).toBe("T1");
+    expect(r.selectedModel).toBeNull();
+    expect(r.effectiveEffort).toBeNull();
+    expect(r.privacyGuard).toBe("allowed");
   });
 
   test("T0 effort defaults to medium when client sends none", () => {
@@ -104,9 +107,11 @@ describe("resolveTierSynchronous", () => {
     expect(r.routeReason).toContain("enabled");
   });
 
-  test("unknown GPU state keeps T1 routing (fail-open to local attempt)", () => {
+  // Blocco 4 (aggiornato dal Blocco 3): GPU UNKNOWN non entra più in T1
+  // (fail-open deprecato): bypass istantaneo a T2 per il traffico normale.
+  test("unknown GPU state bypasses T1 (Blocco 4 short-circuit fix)", () => {
     const r = resolve("rora-auto", openPlan, "UNKNOWN", { privacy: "open" });
-    expect(r.tier).toBe("T1");
+    expect(r.tier).toBe("T2");
   });
 
   test("zero-I/O warm path: 1000 resolutions well under 1ms each", () => {
