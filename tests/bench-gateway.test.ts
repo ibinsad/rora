@@ -10,6 +10,8 @@ test('bench-gateway: separate process, P50/P95/P99, failures==0, P95 < 15ms, RSS
   // cache semantics: every measured non-stream was MISS, every SSE was BYPASS
   expect(report.nonstream.misses).toBe(50);
   expect(report.sse.bypass).toBe(50);
+  // real gateway reached the mock upstream exactly once per measured request
+  expect(report.upstream_calls_measured).toBe(100);
   // zero inference: the child never contacts an upstream
   expect(report.zero_inference).toBe(true);
   // latency gates

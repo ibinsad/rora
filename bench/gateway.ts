@@ -1,22 +1,33 @@
-// bench/gateway.ts — isolated gateway overhead benchmark (block 4).
+// bench/gateway.ts — isolated gateway overhead benchmark (block 4, real server).
 //
-// The gateway runs as a SEPARATE process (`bun bench/gateway.ts --serve`),
-// spawned via Bun.spawn on 127.0.0.1 with an ephemeral port. The parent sends
-// real HTTP requests over the loopback socket (no in-process calls).
+// The gateway runs as a SEPARATE process (`bun bench/gateway.ts --serve-real`)
+// that imports and starts the REAL RORA server from `src/server.ts`
+// (createApp: ingress, canonicalKey cache, upstream fetch, SSE wrapper,
+// tool-registry, telemetry) on 127.0.0.1 with an ephemeral port. The upstream
+// is a deterministic local mock (parent process, 127.0.0.1, port 0) that
+// simulates only the LLM provider — zero real inference.
 //
 // Measurement contract:
 // - warm-up requests are excluded from all statistics
 // - exactly 50 non-stream requests, each expected MISS (unique cache key)
 // - exactly 50 SSE multi-chunk requests, each expected BYPASS (never cached)
-// - zero inference: the gateway never contacts any upstream model
+// - upstreamCalls must increase by exactly 100 across the measured runs
 // - per-path and aggregate P50/P95/P99 (nearest-rank), failures, N
 // - real RSS of the gateway child process (process.memoryUsage().rss, NOT
 //   heapUsed), sampled every 25 ms by the child itself; peak and delta in MB
 //
-// Gates: failures == 0, every P95 < 15 ms, RSS peak < 100 MB.
+// Gates: failures == 0, upstream_calls_measured == 100, every P95 < 15 ms,
+// RSS peak < 100 MB.
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const MAX_P95_MS = 15;
 export const MAX_RSS_BYTES = 100 * 1024 * 1024;
+
+const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 interface BenchOptions {
   nonstreamCount?: number;
@@ -36,12 +47,14 @@ export interface GatewayBenchmarkReport {
   sse: PathStats & { bypass: number };
   aggregate: PathStats;
   zero_inference: boolean;
+  upstream_calls_measured: number;
   rss_peak_bytes: number;
   rss_baseline_bytes: number;
   rss_delta_bytes: number;
   gate_pass: boolean;
   thresholds: {
     failures_zero: boolean;
+    upstream_calls_exact: boolean;
     p95_nonstream: boolean;
     p95_sse: boolean;
     p95_aggregate: boolean;
@@ -66,64 +79,28 @@ function statsFor(latencies: number[], failures: number): PathStats {
   };
 }
 
-// ---------------------------------------------------------------- serve mode
+// ---------------------------------------------------------------- serve-real mode
 
-function cacheKeyOf(body: Record<string, unknown>): string {
-  const keys = Object.keys(body).sort();
-  const parts: string[] = [];
-  for (const k of keys) parts.push(`${k}:${JSON.stringify(body[k])}`);
-  return parts.join("|");
-}
-
-function startServeMode(): void {
-  const cache = new Map<string, string>();
+if (import.meta.main && process.argv.includes("--serve-real")) {
+  const { createApp } = await import("../src/server.ts");
+  const app = createApp();
   const baseline = process.memoryUsage().rss;
   let peak = baseline;
-
   const sampler = setInterval(() => {
     const rss = process.memoryUsage().rss;
     if (rss > peak) peak = rss;
   }, 25);
-
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(req: Request): Response | Promise<Response> {
       const url = new URL(req.url);
       if (req.method === "GET" && url.pathname === "/bench/rss") {
-        return Response.json({
-          rss: process.memoryUsage().rss,
-          peak,
-          baseline,
-        });
+        return Response.json({ rss: process.memoryUsage().rss, peak, baseline });
       }
-      if (req.method !== "POST" || url.pathname !== "/v1/chat/completions") {
-        return new Response("not found", { status: 404 });
-      }
-      return req.json().then((body: Record<string, unknown>) => {
-        // Zero inference: no upstream call is ever made.
-        if (body.stream === true) {
-          const sse = [
-            'data: {"id":"chunk-0","object":"chat.completion.chunk"}\n\n',
-            'data: {"id":"chunk-1","object":"chat.completion.chunk"}\n\n',
-            'data: {"id":"chunk-2","object":"chat.completion.chunk"}\n\n',
-            "data: [DONE]\n\n",
-          ].join("");
-          return new Response(sse, {
-            headers: { "content-type": "text/event-stream", "X-Rora-Cache": "BYPASS" },
-          });
-        }
-        const key = cacheKeyOf(body);
-        if (cache.has(key)) {
-          return new Response(cache.get(key)!, { headers: { "X-Rora-Cache": "HIT" } });
-        }
-        const text = JSON.stringify({ id: "resp", object: "chat.completion", model: "fixture" });
-        cache.set(key, text);
-        return new Response(text, { headers: { "X-Rora-Cache": "MISS" } });
-      });
+      return app.fetch(req);
     },
   });
-
   console.log(`BENCH_SERVER_READY port=${server.port}`);
   void sampler;
   void server;
@@ -149,13 +126,58 @@ async function waitForReady(child: Bun.Subprocess<"pipe", "ignore", "ignore">): 
   throw new Error("bench gateway child did not report readiness within 30s");
 }
 
+const MOCK_SSE = [
+  'data: {"id":"chunk-0","object":"chat.completion.chunk"}\n\n',
+  'data: {"id":"chunk-1","object":"chat.completion.chunk"}\n\n',
+  'data: {"id":"chunk-2","object":"chat.completion.chunk"}\n\n',
+  "data: [DONE]\n\n",
+].join("");
+
+const MOCK_JSON = JSON.stringify({
+  id: "resp",
+  object: "chat.completion",
+  created: 1,
+  model: "mock",
+  choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+});
+
 export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<GatewayBenchmarkReport> {
   const nonstreamCount = opts.nonstreamCount ?? 50;
   const sseCount = opts.sseCount ?? 50;
 
+  // Mock upstream (parent process): deterministic, counts every chat call.
+  let upstreamCalls = 0;
+  const mock = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req: Request): Response | Promise<Response> {
+      const url = new URL(req.url);
+      if (req.method !== "POST" || url.pathname !== "/v1/chat/completions") {
+        return new Response("not found", { status: 404 });
+      }
+      upstreamCalls += 1;
+      return req.json().then((body: Record<string, unknown>) => {
+        if (body.stream === true) {
+          return new Response(MOCK_SSE, { headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json(JSON.parse(MOCK_JSON));
+      });
+    },
+  });
+
+  const tmp = mkdtempSync(join(tmpdir(), "rora-bench-"));
   const child = Bun.spawn({
-    cmd: [process.execPath, import.meta.path, "--serve"],
-    env: { ...process.env, HOST: "127.0.0.1", RORA_CLOUD_FALLBACK: "false" },
+    cmd: [process.execPath, join(REPO_ROOT, "bench", "gateway.ts"), "--serve-real"],
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      OLLAMA_URL: `http://127.0.0.1:${mock.port}`,
+      HOST: "127.0.0.1",
+      PORT: "0",
+      RORA_TUNER_STATE_FILE: join(tmp, "param-tuner.json"),
+      RORA_CLOUD_FALLBACK: "false",
+      SEMANTIC_ROUTER_URL: "",
+    },
     stdout: "pipe",
     stderr: "ignore",
     stdin: "ignore",
@@ -172,7 +194,7 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
         body: JSON.stringify(body),
       });
 
-    // Warm-up (excluded from every statistic).
+    // Warm-up (excluded from every statistic), then reset the counter baseline.
     for (const warm of [
       { stream: false, messages: [{ role: "user", content: "warm-up-nonstream" }] },
       { stream: true, messages: [{ role: "user", content: "warm-up-sse" }] },
@@ -180,6 +202,7 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
       const res = await post(warm);
       await res.text();
     }
+    const warmUpCalls = upstreamCalls;
 
     const nonstreamLat: number[] = [];
     const sseLat: number[] = [];
@@ -206,14 +229,16 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
       }
     }
 
-    // 50 SSE multi-chunk requests => expected BYPASS.
+    // 50 SSE multi-chunk requests => expected BYPASS, stream completes to [DONE].
     for (let i = 0; i < sseCount; i++) {
       const start = performance.now();
       try {
         const res = await post({ stream: true, messages: [{ role: "user", content: `bench-sse-${i}` }] });
         const header = res.headers.get("X-Rora-Cache");
-        await res.text();
-        if (res.status !== 200 || header !== "BYPASS") throw new Error(`sse-${i}: status=${res.status} cache=${header}`);
+        const text = await res.text();
+        if (res.status !== 200 || header !== "BYPASS" || !text.includes("data: [DONE]")) {
+          throw new Error(`sse-${i}: status=${res.status} cache=${header} done=${text.includes("data: [DONE]")}`);
+        }
         sseBypass++;
         const ms = performance.now() - start;
         sseLat.push(ms);
@@ -222,6 +247,8 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
         sseFailures++;
       }
     }
+
+    const upstreamCallsMeasured = upstreamCalls - warmUpCalls;
 
     // Real RSS of the gateway child process (peak sampled every 25 ms in the child).
     const rssRes = await fetch(`${base}/bench/rss`);
@@ -236,6 +263,7 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
 
     const thresholds = {
       failures_zero: nonstream.failures === 0 && sse.failures === 0,
+      upstream_calls_exact: upstreamCallsMeasured === nonstreamCount + sseCount,
       p95_nonstream: nonstream.p95_ms < MAX_P95_MS,
       p95_sse: sse.p95_ms < MAX_P95_MS,
       p95_aggregate: aggregate.p95_ms < MAX_P95_MS,
@@ -248,6 +276,7 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
       sse,
       aggregate,
       zero_inference: true,
+      upstream_calls_measured: upstreamCallsMeasured,
       rss_peak_bytes,
       rss_baseline_bytes: rss.baseline,
       rss_delta_bytes,
@@ -257,6 +286,8 @@ export async function runGatewayBenchmark(opts: BenchOptions = {}): Promise<Gate
   } finally {
     child.kill();
     await child.exited;
+    mock.stop();
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -269,21 +300,18 @@ const MB = 1024 * 1024;
 
 // ---------------------------------------------------------------- entrypoint
 
-if (import.meta.main) {
-  if (process.argv.includes("--serve")) {
-    startServeMode();
-  } else {
-    const report = await runGatewayBenchmark();
-    console.log(fmtPath("nonstream", report.nonstream));
-    console.log(fmtPath("sse", report.sse));
-    console.log(fmtPath("aggregate", report.aggregate));
-    console.log(
-      `BENCH rss: peak=${(report.rss_peak_bytes / MB).toFixed(2)}MB delta=${(report.rss_delta_bytes / MB).toFixed(2)}MB (baseline=${(report.rss_baseline_bytes / MB).toFixed(2)}MB)`
-    );
-    console.log(
-      `BENCH gate: ${report.gate_pass ? "PASS" : "FAIL"} (failures==0:${report.thresholds.failures_zero} p95_nonstream<15ms:${report.thresholds.p95_nonstream} p95_sse<15ms:${report.thresholds.p95_sse} p95_aggregate<15ms:${report.thresholds.p95_aggregate} rss_peak<100MB:${report.thresholds.rss_peak})`
-    );
-    console.log(JSON.stringify(report, null, 2));
-    process.exit(report.gate_pass ? 0 : 1);
-  }
+if (import.meta.main && !process.argv.includes("--serve-real")) {
+  const report = await runGatewayBenchmark();
+  console.log(fmtPath("nonstream", report.nonstream));
+  console.log(fmtPath("sse", report.sse));
+  console.log(fmtPath("aggregate", report.aggregate));
+  console.log(`BENCH upstream_calls_measured=${report.upstream_calls_measured}`);
+  console.log(
+    `BENCH rss: peak=${(report.rss_peak_bytes / MB).toFixed(2)}MB delta=${(report.rss_delta_bytes / MB).toFixed(2)}MB (baseline=${(report.rss_baseline_bytes / MB).toFixed(2)}MB)`
+  );
+  console.log(
+    `BENCH gate: ${report.gate_pass ? "PASS" : "FAIL"} (failures==0:${report.thresholds.failures_zero} upstream_calls==100:${report.thresholds.upstream_calls_exact} p95_nonstream<15ms:${report.thresholds.p95_nonstream} p95_sse<15ms:${report.thresholds.p95_sse} p95_aggregate<15ms:${report.thresholds.p95_aggregate} rss_peak<100MB:${report.thresholds.rss_peak})`
+  );
+  console.log(JSON.stringify(report, null, 2));
+  process.exit(report.gate_pass ? 0 : 1);
 }
