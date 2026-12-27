@@ -1,3 +1,5 @@
+import { normalizeProviderPayload } from "./core/3-router/param-normalizer";
+import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { randomUUID } from "node:crypto";
@@ -69,6 +71,7 @@ const ChatRequestSchema = z.object({
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   seed: z.number().optional(),
   reasoning_effort: z.string().optional(),
+  reasoning: z.record(z.string(),z.unknown()).optional(),
   presence_penalty: z.number().optional(),
   frequency_penalty: z.number().optional(),
   app_id: z.string().optional(),
@@ -158,6 +161,7 @@ export interface AppDeps {
   semanticRouter?: ChatEngine;
   obsidianVaultPath?: string;
   upstreamTimeoutMs?: number;
+  preTtftTimeoutMs?: number;
   hitlStore?: HitlSessionStore;
   director?: LocalDirectorSupervisor;
   apps?: AppGrant[];
@@ -506,6 +510,7 @@ export function createApp(deps: AppDeps = {}): Hono {
         tierResolve.routeReason = `${tierResolve.routeReason} → T1 lease unavailable, scale to T2`;
       }
     }
+    try {
 
     // Egress guard (difesa in profondità): upstream locale deve essere loopback per local_only.
     if (plan.privacy === "local_only" || body.local_only) {
@@ -570,7 +575,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
     const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
     const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
-    const generation = { model: resolvedModel, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    const generation = { model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
     const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
     // Inject tier routing headers
     if (explain) {
@@ -640,9 +645,11 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
+    // Preserve legacy pass-through when tier guards are not configured.
+    if (!deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && (!privateRequest || (body.stream && !isCloudRequest))) {
     const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { ...generation, messages };
+    const upstreamReq = { ...generation, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
     stage("executor");
     if (!breaker.allow()) {
       abort.dispose();
@@ -794,6 +801,182 @@ export function createApp(deps: AppDeps = {}): Hono {
       const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
       return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
     }
+    }
+    stage("executor");
+    const first = { tier: tierResolve.tier, engine: selectedEngine, model: resolvedModel, provider: providerLabel };
+    const attempts = [first];
+    if (!privateRequest && !receipts.tracked && !isCloudRequest && process.env.RORA_CLOUD_FALLBACK === "true" && first.tier !== "T0") {
+      const targets = getCloudFallbacks();
+      for (const tier of ["T2", "T3"] as const) {
+        if (tier <= first.tier) continue;
+        const target = targets.find(x => x.model.endsWith(":free") === (tier === "T2"));
+        if (target) attempts.push({ tier, engine: createCloudEngine(target), model: target.model, provider: target.provider });
+      }
+    }
+    for (const attempt of attempts) {
+      const { tier, engine, model: resolvedModel, provider: providerLabel } = attempt;
+      const breaker = getBreaker(engine.name);
+      const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+      let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let transferred = false;
+      try {
+        const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
+        const upstreamReq = { ...payload, model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
+        if (explain) {
+          c.header("X-Rora-Tier", tier);
+          c.header("X-Rora-Effort", appliedEffort);
+        }
+        abort.signal.throwIfAborted();
+        if (body.stream) {
+          const deadline = new AbortController();
+          timer = setTimeout(() => deadline.abort(), deps.preTtftTimeoutMs ?? 15000);
+          const signal = AbortSignal.any([abort.signal, deadline.signal]);
+          const up = await engine.chatStream(upstreamReq, signal);
+          const reader = (up.body as unknown as ReadableStream<Uint8Array>).getReader();
+          pending = reader;
+          const prefix = await readSsePrefix(reader, signal);
+          clearTimeout(timer);
+          signal.throwIfAborted();
+        breaker.recordSuccess();
+        const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
+        if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
+        if (explain) {
+          streamHeaders["X-Rora-Path"] = plan.path;
+          streamHeaders["X-Rora-Model"] = resolvedModel;
+          streamHeaders["X-Rora-Provider"] = providerLabel;
+        }
+        const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
+        rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
+        if (explain) {
+          streamHeaders["X-Rora-Tier"] = tier;
+          streamHeaders["X-Rora-Effort"] = appliedEffort;
+        }
+        const lease = t1Lease;
+        let index = 0, closed = false;
+        const events = new ToolEvents();
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        function finish() {
+          if (closed) return;
+          closed = true;
+          signal.removeEventListener("abort", onAbort);
+          abort.dispose();
+          lease?.release();
+        }
+        function onAbort() {
+          finish();
+          void reader.cancel().catch(() => {});
+          controller.error(signal.reason);
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            controller = ctrl;
+            signal.addEventListener("abort", onAbort, { once: true });
+          },
+          async pull(ctrl) {
+            let chunk: Awaited<ReturnType<typeof reader.read>>;
+            try {
+              chunk = index < prefix.length ? { done:false, value:prefix[index++]! } : await reader.read();
+            } catch (error) {
+              if (closed) return;
+              finish();
+              receipts.finish?.("ambiguous");
+              rec.error = "upstream_stream_error";
+              ctrl.error(error);
+              return;
+            }
+            if (closed) return;
+            try {
+              if (chunk.done) {
+                registry.publish(events.finish(), resolvedModel, body.messages);
+                receipts.finish?.("resolved");
+                rec.stream_complete_ms = performance.now() - t0;
+                finish();
+                ctrl.close();
+              } else {
+                events.feed(chunk.value);
+                ctrl.enqueue(chunk.value);
+              }
+            } catch (error) {
+              finish();
+              receipts.finish?.("ambiguous");
+              rec.error = error instanceof Error && error.message === "truncated_stream"
+                ? "truncated_stream" : "invalid_tool_call_id";
+              ctrl.close();
+              await reader.cancel().catch(() => undefined);
+            }
+          },
+          async cancel(reason) {
+            finish();
+            receipts.finish?.("ambiguous");
+            rec.error = "client_cancelled";
+            await reader.cancel(reason).catch(() => undefined);
+          },
+        });
+        const response = new Response(stream, { status: 200, headers: streamHeaders });
+        transferred = true;
+        t1Lease = null;
+        return response;
+      }
+      const completion = await engine.chat(upstreamReq, abort.signal);
+      breaker.recordSuccess();
+      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
+      // Verifier + cascade recovery on the slow path when a fallback engine is configured.
+      const verifyMode = plan.verifier.mode;
+      const fallback = privateRequest || attempt !== first ? undefined : deps.fallbackEngine;
+      let final = completion;
+      stage("verifier");
+      if (!hasTools && !completionIds(completion).length && !body.stream && verifyMode === "deterministic" && fallback) {
+        const cascade = await executeWithCascade(
+          async () => completion.choices?.[0]?.message?.content ?? "",
+          async (reason) => {
+            const retry = await fallback.chat(upstreamReq, abort.signal);
+            return retry.choices?.[0]?.message?.content ?? "";
+          },
+          (content) => verifyResponse(content, verifyMode),
+        );
+        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
+      }
+      const ids = completionIds(final);
+      registry.publish(ids, resolvedModel, body.messages);
+      receipts.finish?.("resolved");
+      if (ids.length || attempt !== first || privateRequest) {
+        if (!privateRequest) cacheStatus = "BYPASS";
+      } else {
+        if (cacheKey) cache.set(cacheKey, final);
+        if (idemKey) idem.set(idemKey, final);
+      }
+      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
+      if (explain) {
+        c.header("X-Rora-Path", plan.path);
+        c.header("X-Rora-Privacy", plan.privacy);
+        c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
+        c.header("X-Rora-Model", resolvedModel);
+        c.header("X-Rora-Provider", providerLabel);
+        c.header("X-Rora-Variant", tuningPick.variant.variantId);
+      }
+      const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
+      return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
+      } catch (e) {
+        if (pending) void pending.cancel().catch(() => {});
+        const msg = String(e);
+        const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
+        const clientAbort = c.req.raw.signal.aborted;
+        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        if (!clientAbort && retry) breaker.recordFailure();
+        if (!clientAbort && retry && attempt !== attempts[attempts.length - 1]) continue;
+        return c.json({error:{message: clientAbort ? "Client aborted" : "Upstream unavailable", type:"upstream_error",code:clientAbort ? "client_abort" : "upstream_error"}}, (clientAbort ? 499 : status || 503) as ContentfulStatusCode);
+      } finally {
+        clearTimeout(timer);
+        if (!transferred) {
+          abort.dispose();
+          t1Lease?.release();
+          t1Lease = null;
+        }
+      }
+    }
+    return c.json({error:{message:"No upstream"}}, 503);
+    } finally { t1Lease?.release(); }
     };
     const response = await handle();
     const last = active;
