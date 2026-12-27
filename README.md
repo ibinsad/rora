@@ -8,6 +8,22 @@ RORA gives you one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1` in f
 
 **Status:** v0.5.0 — Bun + TypeScript, tests passing.
 
+## What's in v0.5.0
+
+- **Stream-aware `tool_call_id` registry:** bounded TTL/LRU registry that reassembles incremental SSE tool calls without buffering the whole stream.
+- **Deterministic bounded in-memory anti-replay:** atomic reservations bound to the causal prefix, multi-turn history preserved, HTTP 400 traced on replay/model mismatch.
+- **Canonical cache isolation:** reordered JSON keys still HIT, generation parameters stay separate (MISS), SSE and tool-calling requests are always BYPASS.
+- **Isolated gateway benchmark:** `bench/gateway.ts` runs the real `src/server.ts` against a deterministic local mock upstream — 50 non-stream MISS + 50 SSE BYPASS, P95 `0.682 ms` / `0.611 ms` (gate < 15 ms), RSS peak `63.29 MB` (gate < 100 MB), `199/199` tests passing.
+
+## Quick Start & Verification
+
+```bash
+bun run verify:all          # full test suite + gates
+bun run bench/gateway.ts    # isolated gateway overhead benchmark
+```
+
+Release notes: [docs/v0.5-release.md](./docs/v0.5-release.md) — history: [CHANGELOG.md](./CHANGELOG.md).
+
 ## Quick Start (30 seconds)
 
 ```bash
@@ -45,7 +61,14 @@ Supported clients: `cursor`, `hermes`, `open-webui`, `opencode`, `continue`, `ro
 ## Current Scope & Roadmap
 
 - **Runtime LoRA loading:** `.loras/` is detected and tracked in `model-profiles.yaml` and `/admin/tuning`, while dynamic loading for individual runners is planned.
-- **Status:** young project (v0.3.x), designed for local use and active experimentation on coding agents.
+- **Status:** young project (v0.5.0), designed for local use and active experimentation on coding agents.
+
+## Known Limitations (v0.5.0)
+
+- The `tool_call_id` registry is in-memory only: entries are lost on restart and subject to TTL expiry / LRU eviction once settled.
+- Untracked tool results are fail-open with a structured `tool_call_untracked_fail_open` trace.
+- No durable exactly-once guarantee on ambiguous upstream outcomes (timeout/mid-flight drop): the receipt is released for retry.
+- Pending IDs pinned without expiry can only be drained by the upstream timeout; a stuck upstream can hold registry slots until the wall-time timeout fires.
 
 ## CLI Reference
 
@@ -92,5 +115,6 @@ bun run up -- --docker --profile routers
 ## Documentation
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md)
+- [docs/v0.5-release.md](./docs/v0.5-release.md)
 - [CHANGELOG.md](./CHANGELOG.md)
 - [CONTRIBUTING.md](./CONTRIBUTING.md)
