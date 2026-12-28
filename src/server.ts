@@ -816,10 +816,13 @@ export function createApp(deps: AppDeps = {}): Hono {
     for (const attempt of attempts) {
       const { tier, engine, model: resolvedModel, provider: providerLabel } = attempt;
       const breaker = getBreaker(engine.name);
-      // Blocco 6A: circuit-breaker gate also on the unified dispatch (v0.5 parity: 503 circuit_open).
-      // Gate evaluated BEFORE createRequestAbortSignal and before T1Lease use, ensuring leak-safe
-      // allocation: a denied attempt never creates an abort timer/listener.
+      if (c.req.raw.signal.aborted) {
+        return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+      }
+      // Routing already reserved T1. Never carry that slot into a fallback.
       if (!breaker.allow()) {
+        t1Lease?.release();
+        t1Lease = null;
         if (attempt !== attempts[attempts.length - 1]) continue;
         receipts.finish?.("retry");
         return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503 as ContentfulStatusCode);
@@ -828,6 +831,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let transferred = false;
+      let preTtftExpired = false;
       try {
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
         const upstreamReq = { ...payload, model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
@@ -838,7 +842,10 @@ export function createApp(deps: AppDeps = {}): Hono {
         abort.signal.throwIfAborted();
         if (body.stream) {
           const deadline = new AbortController();
-          timer = setTimeout(() => deadline.abort(), deps.preTtftTimeoutMs ?? 15000);
+          timer = setTimeout(() => {
+            preTtftExpired = true;
+            deadline.abort();
+          }, deps.preTtftTimeoutMs ?? 15000);
           const signal = AbortSignal.any([abort.signal, deadline.signal]);
           const up = await engine.chatStream(upstreamReq, signal);
           const reader = (up.body as unknown as ReadableStream<Uint8Array>).getReader();
@@ -970,15 +977,21 @@ export function createApp(deps: AppDeps = {}): Hono {
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
-        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
-        if (!clientAbort && retry) breaker.recordFailure();
+        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        if (!clientAbort && retry && (!status || status >= 500)) breaker.recordFailure();
         if (!clientAbort && retry && attempt !== attempts[attempts.length - 1]) continue;
         if (clientAbort) return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
         // Blocco 6A: v0.5-compatible upstream error mapping on the single unified dispatch.
         let finalStatus: number; let code: string;
-        if (status) { finalStatus = status; code = "upstream_error"; }
+        if (status) {
+          finalStatus = status;
+          code = "upstream_error";
+          if (e instanceof Error && "retryAfter" in e && typeof e.retryAfter === "string") {
+            c.header("Retry-After", e.retryAfter);
+          }
+        }
         else if (abort.signal.aborted || msg.includes("timed out")) { finalStatus = 504; code = "upstream_timeout"; }
-        else if (/pre_ttft/.test(msg)) { finalStatus = 503; code = "upstream_error"; }
+        else if (preTtftExpired || /pre_ttft/.test(msg)) { finalStatus = 503; code = "upstream_error"; }
         else { finalStatus = 502; code = "upstream_unavailable"; }
         return c.json({ error: { message: msg || "Upstream unavailable", type: "upstream_error", code } }, finalStatus as ContentfulStatusCode);
       } finally {

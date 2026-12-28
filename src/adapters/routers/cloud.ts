@@ -108,9 +108,10 @@ function buildCloudPayload(req: ChatReq, model: string, stream: boolean): Record
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined));
 }
 
-function cleanUpstreamErr(provider: CloudProviderId, status: number, txt: string): Error {
+async function cleanUpstreamErr(provider: CloudProviderId, res: Response): Promise<Error> {
+  const txt = await res.text().catch(() => "");
   const oneLine = txt.replace(/\s+/g, " ").trim().slice(0, 200);
-  return new Error(`cloud ${provider} upstream ${status}: ${oneLine}`);
+  return Object.assign(new Error(`cloud ${provider} upstream ${res.status}: ${oneLine}`), { retryAfter: res.headers.get("Retry-After") });
 }
 
 export function createCloudEngine(target: CloudTarget): CloudEngine {
@@ -125,12 +126,12 @@ export function createCloudEngine(target: CloudTarget): CloudEngine {
     name: `cloud:${target.provider}`,
     async chat(req: ChatReq, signal?: AbortSignal) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, false)), signal });
-      if (!res.ok) throw cleanUpstreamErr(target.provider, res.status, await res.text().catch(() => ""));
+      if (!res.ok) throw await cleanUpstreamErr(target.provider, res);
       return res.json();
     },
     async chatStream(req: ChatReq, signal?: AbortSignal) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, true)), signal });
-      if (!res.ok) throw cleanUpstreamErr(target.provider, res.status, await res.text().catch(() => ""));
+      if (!res.ok) throw await cleanUpstreamErr(target.provider, res);
       return res;
     },
   } as CloudEngine;

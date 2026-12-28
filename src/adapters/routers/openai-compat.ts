@@ -108,12 +108,12 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
     },
     async chat(req: ChatRequest, signal?: AbortSignal): Promise<ChatCompletion> {
       const r = await post(req, false, signal);
-      if (!r.ok) throw new Error(`upstream ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
       return (await r.json()) as ChatCompletion;
     },
     async chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response> {
       const r = await post(req, true, signal);
-      if (!r.ok) throw new Error(`upstream ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
       return r;
     },
   };
