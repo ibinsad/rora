@@ -64,6 +64,9 @@ export function anthropicToOpenAiRequest(body: Record<string, unknown>): Record<
   if (typeof body.temperature === "number") out.temperature = body.temperature;
   if (typeof body.top_p === "number") out.top_p = body.top_p;
   if (typeof body.stream === "boolean") out.stream = body.stream;
+  // v0.6.2 Task 2: preserve the local_only privacy flag through the
+  // /v1/messages -> /v1/chat/completions delegation (never dropped).
+  if (body.local_only === true) out.local_only = true;
   if (Array.isArray(body.stop_sequences)) out.stop = body.stop_sequences;
   const tools = body.tools;
   if (Array.isArray(tools) && tools.length > 0) {

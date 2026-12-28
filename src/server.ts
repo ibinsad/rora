@@ -178,9 +178,25 @@ export interface AppDeps {
   t1Guard?: T1ConcurrencyGuard;
   /** v0.6.1: per-app 429 cooldown. Fresh instance per createApp call — never global. */
   rateLimitCooldown?: RateLimitCooldown;
+  /** v0.6.2: planner override for tests — defaults to the real classifyL0.
+   * @internal — never wired from env, headers, or HTTP bodies. */
+  classify?: typeof classifyL0;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
+
+/** v0.6.2: HTTP header values must be printable ASCII. Router route reasons use
+ * "→"/"→" for readability, so any header emission goes through this sanitizer.
+ * Control chars (incl. CR/LF/NUL) collapse to spaces; unknown non-ASCII
+ * becomes "?" so the substitution stays visible; the /u flag keeps surrogate
+ * pairs a single unit. @internal — exported for unit tests only. */
+export function headerSafe(value: string): string {
+  return value
+    .replace(/[\x00-\x1F\x7F]/g, " ")
+    .replace(/[^\x20-\x7E]/gu, (ch) => (ch === "→" || ch === "→" ? "->" : "?"))
+    .replace(/ {2,}/g, " ")
+    .trim();
+}
 
 export function createApp(deps: AppDeps = {}) {
   const app = new Hono();
@@ -198,6 +214,7 @@ export function createApp(deps: AppDeps = {}) {
   const cache = new SemanticCache(256, 600_000, 0.92, false);
   const sessionPins = new SessionPinStore();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
+  const classify = deps.classify ?? classifyL0;
   const liveModelsCache = new Map<string, { at: number; ids: string[] }>();
   let tunerRequestSeq = 0;
 
@@ -220,7 +237,7 @@ export function createApp(deps: AppDeps = {}) {
     const budget = authBudget.budgetCheck(input.app_id);
     if (!budget.ok) return new Response(JSON.stringify({ error: budget.error }), { status: budget.status, headers: { "content-type": "application/json" } });
 
-    let plan = classifyL0({ prompt: input.prompt, app_id: input.app_id, local_only: input.local_only });
+    let plan = classify({ prompt: input.prompt, app_id: input.app_id, local_only: input.local_only });
     const l1 = classifyL1(plan, input.prompt, input.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
 
@@ -383,7 +400,7 @@ export function createApp(deps: AppDeps = {}) {
       return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }
 
-    const plan = classifyL0(body);
+    const plan = classify(body);
     const latency = Math.round((performance.now() - t0) * 100) / 100;
     const signals = detectL0(body.prompt);
 
@@ -465,7 +482,7 @@ export function createApp(deps: AppDeps = {}) {
     stage("privacy");
     const signals = detectL0(allContent);
     stage("planner");
-    let plan = classifyL0({ prompt: allContent, app_id: body.app_id, local_only: body.local_only }, signals);
+    let plan = classify({ prompt: allContent, app_id: body.app_id, local_only: body.local_only }, signals);
     const l1 = classifyL1(plan, prompt, body.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
     path = plan.path;
@@ -492,21 +509,29 @@ export function createApp(deps: AppDeps = {}) {
       gpuStale,
       t1Saturated,
     );
+    // v0.6.2 Task 2: a local_only request (body flag or classifier) must never be
+    // labeled T2/T3 on the wire. Execution stays on the local tier and headers
+    // mark T1 local explicitly (allow_local stays honored on fresh UNKNOWN).
+    const localOnlyRequest = body.local_only === true || plan.privacy === "local_only";
+    const localOnlyRouteReason = `local_only -> local execution (GPU state=${gpuGuardState}, allow_local)`;
 
     // Privacy hard-guard (before cache).
     if (tierResolve.blockReason) {
       c.header("Retry-After", String(tierResolve.retryAfterSec ?? 5));
+      c.header("X-Rora-Privacy", "local_only");
       if (explain) {
         c.header("X-Rora-Tier", tierResolve.tier);
-        c.header("X-Rora-Route-Reason", tierResolve.routeReason);
+        c.header("X-Rora-Route-Reason", headerSafe(tierResolve.routeReason));
         c.header("X-Rora-Effort", tierResolve.effectiveEffort ?? "");
       }
       return c.json({ error: { message: `local_only blocked: ${tierResolve.blockReason}`, type: "upstream_error", code: tierResolve.blockReason } }, 503);
     }
     if (tierResolve.privacyGuard === "blocked_local_only") {
+      c.header("X-Rora-Privacy", "local_only");
       return c.json({ error: { message: "Privacy local_only: cloud sends blocked", type: "invalid_request_error", code: "privacy_local_only" } }, 400);
     }
     if (tierResolve.privacyGuard === "blocked_gpu_busy") {
+      c.header("X-Rora-Privacy", "local_only");
       return c.json({ error: { message: "GpuGuard BUSY with local_only privacy", type: "upstream_error", code: "local_only_gpu_busy" } }, 503);
     }
 
@@ -529,6 +554,7 @@ export function createApp(deps: AppDeps = {}) {
       if (!t1Lease) {
         if (plan.privacy === "local_only") {
           c.header("Retry-After", "2");
+          c.header("X-Rora-Privacy", "local_only");
           return c.json({ error: { message: "local_only blocked: local_only_t1_busy", type: "upstream_error", code: "local_only_t1_busy" } }, 503);
         }
         // traffico normale: scala a T2, header riflettono il tier reale.
@@ -544,6 +570,7 @@ export function createApp(deps: AppDeps = {}) {
         try {
           assertLoopbackUrl(localUpstream);
         } catch {
+          c.header("X-Rora-Privacy", "local_only");
           return c.json({ error: { message: "local_only blocked: local_only_egress_blocked", type: "upstream_error", code: "local_only_egress_blocked" } }, 503);
         }
       }
@@ -603,12 +630,20 @@ export function createApp(deps: AppDeps = {}) {
     const generation = { model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
     const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
     // Inject tier routing headers
-    if (explain) {
+    // v0.6.2 Task 2 (Caso B): on every local_only outcome the wire is marked
+    // T1 local + explicit privacy — never T2/T3 "free" labels — while routing
+    // itself stays untouched (allow_local honored, existing contracts intact).
+    if (localOnlyRequest) {
+      c.header("X-Rora-Privacy", "local_only");
+      c.header("X-Rora-Tier", "T1");
+      if (explain) c.header("X-Rora-Route-Reason", headerSafe(localOnlyRouteReason));
+      if (explain) c.header("X-Rora-Effort", effectiveEffort ?? "");
+    } else if (explain) {
       c.header("X-Rora-Tier", tierResolve.tier);
-      c.header("X-Rora-Route-Reason", routeReason);
+      c.header("X-Rora-Route-Reason", headerSafe(routeReason));
       c.header("X-Rora-Effort", effectiveEffort ?? "");
     }
-    const eligible = !privateRequest && !hasTools && !body.stream && lastUser;
+    const eligible = !privateRequest && !hasTools && !body.stream && lastUser && !localOnlyRequest;
     cacheStatus = privateRequest ? "BYPASS_PRIVACY" : eligible ? "MISS" : "BYPASS";
     if (eligible) stage("cache");
     const cacheKey = eligible ? canonicalCacheKey({
@@ -710,7 +745,9 @@ export function createApp(deps: AppDeps = {}) {
             c.header("X-Rora-Model", fb.model);
             c.header("X-Rora-Provider", fb.provider);
           }
-          recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
+          // local_only never falls back to cloud; guard anyway so a future
+          // fail-open change cannot leak provider metadata for local_only.
+          if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
 
           registry.publish(completionIds(fbCompletion), fb.model, body.messages);
           const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
@@ -728,7 +765,8 @@ export function createApp(deps: AppDeps = {}) {
       const completion = await selectedEngine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
-      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
+      // local_only: bypass shared telemetry (buffer + optional OTLP egress).
+      if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
       const fallback = deps.fallbackEngine;
@@ -826,7 +864,7 @@ export function createApp(deps: AppDeps = {}) {
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
         const upstreamReq = { ...payload, model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
         if (explain) {
-          c.header("X-Rora-Tier", tier);
+          c.header("X-Rora-Tier", localOnlyRequest ? "T1" : tier);
           c.header("X-Rora-Effort", appliedEffort);
         }
         abort.signal.throwIfAborted();
@@ -855,6 +893,11 @@ export function createApp(deps: AppDeps = {}) {
         breaker.recordSuccess();
         const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
         if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
+        if (localOnlyRequest) {
+          streamHeaders["X-Rora-Privacy"] = "local_only";
+          streamHeaders["X-Rora-Tier"] = "T1";
+          if (explain) streamHeaders["X-Rora-Route-Reason"] = headerSafe(localOnlyRouteReason);
+        }
         if (explain) {
           streamHeaders["X-Rora-Path"] = plan.path;
           streamHeaders["X-Rora-Model"] = resolvedModel;
@@ -863,7 +906,7 @@ export function createApp(deps: AppDeps = {}) {
         const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
         rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
         if (explain) {
-          streamHeaders["X-Rora-Tier"] = tier;
+          streamHeaders["X-Rora-Tier"] = localOnlyRequest ? "T1" : tier;
           streamHeaders["X-Rora-Effort"] = appliedEffort;
         }
         const lease = t1Lease;
@@ -953,7 +996,8 @@ export function createApp(deps: AppDeps = {}) {
       }
       const completion = await engine.chat(upstreamReq, abort.signal);
       breaker.recordSuccess();
-      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
+      // local_only: bypass shared telemetry (buffer + optional OTLP egress).
+      if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
       const fallback = privateRequest || attempt !== first ? undefined : deps.fallbackEngine;
@@ -1105,7 +1149,7 @@ export function createApp(deps: AppDeps = {}) {
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
     const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
     const roraHeaders: Record<string, string> = {};
-    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort"]) {
+    for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after"]) {
       const v = up.headers.get(h);
       if (v) roraHeaders[h] = v;
     }
@@ -1118,7 +1162,7 @@ export function createApp(deps: AppDeps = {}) {
         if (err?.error?.code === "server_overloaded") return c.json({ type: "error", error: err.error }, 503);
         if (err?.error?.message) message = err.error.message;
       } catch { /* keep default */ }
-      return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode);
+      return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode, roraHeaders);
     }
     if (rawBody.stream === true && up.body) {
       return new Response(openAiSseToAnthropicSse(up.body, requestedModel), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
@@ -1243,7 +1287,7 @@ export function createApp(deps: AppDeps = {}) {
       return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }
 
-    const plan = classifyL0(body);
+    const plan = classify(body);
     const models = selectExecutionModels(await listModels());
     const modelIds = models.map((m) => m.id);
     const result = await executePlan(plan, body.prompt, modelIds);
@@ -1303,10 +1347,51 @@ export function createApp(deps: AppDeps = {}) {
 
   app.get("/ui", (c) => c.html(renderDashboardHtml(PACKAGE_VERSION)));
 
-  return Object.assign(app, { inFlightTotal: () => inFlight });
+  // v0.6.2 Task 1: expose the GpuGuard handle so the real bootstrap (and only
+  // it) can start/stop polling without re-creating the guard. createApp itself
+  // never starts background timers: tests importing this module stay clean.
+  return Object.assign(app, { inFlightTotal: () => inFlight, gpuGuard });
+}
+
+/**
+ * v0.6.2 Task 1: wire the GpuGuard lifecycle into the real runtime only.
+ * startRuntime() starts GPU polling, registers SIGINT/SIGTERM shutdown once,
+ * and returns an idempotent stop() that both stops the guard and removes the
+ * signal listeners (no leaks, no Bun test warnings). Only the entrypoint
+ * (`bun run src/server.ts`, guarded by import.meta.main) calls this: imports
+ * of createApp() in tests never start polling or background timers.
+ */
+export interface RuntimeHandle {
+  stop(): Promise<void>;
+}
+
+export function startRuntime(app: ReturnType<typeof createApp>, opts?: { onSignal?: () => void }): RuntimeHandle {
+  app.gpuGuard.start();
+  let stopped = false;
+  const onSignal = () => {
+    void app.gpuGuard.stop();
+    if (opts?.onSignal) opts.onSignal();
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  return {
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+      await app.gpuGuard.stop();
+    },
+  };
 }
 
 const app = createApp();
+if (import.meta.main) {
+  // Real server boot (not a test import): GPU polling starts here.
+  // SIGINT/SIGTERM must actually terminate the real process: stop the GPU
+  // guard, then exit so bun/native servers do not hang on a second signal.
+  startRuntime(app, { onSignal: () => process.exit(0) });
+}
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 4000);
 
