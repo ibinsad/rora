@@ -21,6 +21,7 @@ import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for eg
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
+import { RateLimitCooldown } from "./core/0-gateway/rate-limit-cooldown";
 import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/auth-budget";
 import { IdempotencyCache } from "./core/0-gateway/idempotency";
 import { SessionPinStore } from "./core/0-gateway/session-pin";
@@ -175,6 +176,8 @@ export interface AppDeps {
   paramTuner?: ParamAutoTuner;
   gpuGuard?: GpuGuard;
   t1Guard?: T1ConcurrencyGuard;
+  /** v0.6.1: per-app 429 cooldown. Fresh instance per createApp call — never global. */
+  rateLimitCooldown?: RateLimitCooldown;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -307,6 +310,8 @@ export function createApp(deps: AppDeps = {}) {
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
   const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
   const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
+  // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
+  const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
 
   const inventory = new ModelInventory({});
   inventory.start();
@@ -670,6 +675,14 @@ export function createApp(deps: AppDeps = {}) {
     }
 
     // Route all SSE through the bounded relay; retain the legacy JSON path.
+    // @deprecated v0.6.1: legacy non-stream JSON dispatch (single upstream, no
+    // pre-TTFT protection). STILL REACHABLE by design — audit found live
+    // callers: every non-stream request from clients created without injected
+    // guards (deps.gpuGuard/t1Guard/preTtftTimeoutMs undefined), which covers
+    // the v0.5 JSON contract and tests such as tests/tool-registry.test.ts,
+    // tests/rc0-cache.test.ts, tests/admin-api.test.ts and
+    // tests/v03-cloud-models.test.ts. Do NOT remove before the unified
+    // dispatch covers the non-stream path (planned v0.7).
     if (!body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && !privateRequest) {
     const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
@@ -791,6 +804,18 @@ export function createApp(deps: AppDeps = {}) {
         receipts.finish?.("retry");
         return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503 as ContentfulStatusCode);
       }
+      // v0.6.1: in-memory 429 cooldown (Retry-After). A cooled engine is skipped
+      // without spending a fetch while a later attempt can still serve the
+      // request. On the LAST attempt the fetch still runs: the v0.5 4xx
+      // passthrough contract (tests/server-block6a "4xx preserve status and
+      // Retry-After" posts consecutive 429/408 to one app and expects a fetch
+      // per request) must keep observing the real upstream status.
+      const cooldownRemainingMs = rateCooldown.remainingMs(engine.name);
+      if (cooldownRemainingMs > 0 && attempt !== attempts[attempts.length - 1]) {
+        t1Lease?.release();
+        t1Lease = null;
+        continue;
+      }
       const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
       let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -817,8 +842,12 @@ export function createApp(deps: AppDeps = {}) {
           pending = reader;
           // Legacy pass-through commits headers immediately and buffers zero bytes.
           // Guarded dispatch must validate a bounded prefix before it can fail over.
+          // v0.6.1 (G9): multi-attempt chains never pass through — the bounded
+          // pre-TTFT prefix is what makes cloud-only failover observable before
+          // the first token. Single-attempt legacy clients keep immediate headers.
           const passThrough = !deps.gpuGuard && !deps.t1Guard && !t1Lease &&
             deps.preTtftTimeoutMs === undefined && deps.maxPreTtftBytes === undefined &&
+            attempts.length <= 1 &&
             (!privateRequest || !isCloudRequest);
           const prefix = passThrough ? [] : await readSsePrefix(reader, signal, deps.maxPreTtftBytes);
           clearTimeout(timer);
@@ -968,6 +997,10 @@ export function createApp(deps: AppDeps = {}) {
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
         const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        // v0.6.1: record the in-memory 429 cooldown before any continue/return,
+        // reading the Retry-After header preserved by the adapter. 429 stays
+        // excluded from circuit-breaker failures (Blocco 6A contract below).
+        if (status === 429) rateCooldown.record429(engine.name, (e as { retryAfter?: string | null }).retryAfter);
         if (!clientAbort && retry && (!status || status >= 500)) breaker.recordFailure();
         if (!clientAbort && retry && attempt !== attempts[attempts.length - 1]) continue;
         if (clientAbort) return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
