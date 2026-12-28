@@ -1,3 +1,5 @@
+import { normalizeProviderPayload } from "./core/3-router/param-normalizer";
+import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { randomUUID } from "node:crypto";
@@ -10,7 +12,12 @@ import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
+import { ModelInventory } from "./core/3-router/model-inventory";
+import { resolveTierSynchronous, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
+import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
+import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
+import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
@@ -64,6 +71,7 @@ const ChatRequestSchema = z.object({
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   seed: z.number().optional(),
   reasoning_effort: z.string().optional(),
+  reasoning: z.record(z.string(),z.unknown()).optional(),
   presence_penalty: z.number().optional(),
   frequency_penalty: z.number().optional(),
   app_id: z.string().optional(),
@@ -153,6 +161,10 @@ export interface AppDeps {
   semanticRouter?: ChatEngine;
   obsidianVaultPath?: string;
   upstreamTimeoutMs?: number;
+  preTtftTimeoutMs?: number;
+  maxPreTtftBytes?: number;
+  streamIdleTimeoutMs?: number;
+  maxInFlightTotal?: number;
   hitlStore?: HitlSessionStore;
   director?: LocalDirectorSupervisor;
   apps?: AppGrant[];
@@ -161,12 +173,16 @@ export interface AppDeps {
   snapshotsDir?: string;
   telemetry?: TelemetryExporter;
   paramTuner?: ParamAutoTuner;
+  gpuGuard?: GpuGuard;
+  t1Guard?: T1ConcurrencyGuard;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
 
-export function createApp(deps: AppDeps = {}): Hono {
+export function createApp(deps: AppDeps = {}) {
   const app = new Hono();
+  const maxInFlight = Math.max(0, Math.floor(deps.maxInFlightTotal ?? 64));
+  let inFlight = 0;
   const breakers = new Map<string, CircuitBreaker>();
 
   const director = deps.director ?? new LocalDirectorSupervisor((process.env.DIRECTOR_MODE ?? "learning") as DirectorMode);
@@ -215,11 +231,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       const provider = new ObsidianMemoryProvider(vaultPath);
       const query = input.prompt.replace(VAULT_RE, " ").trim() || input.prompt;
       const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
-      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const delayP = new Promise<null>((resolve) => {
+        watchdog = setTimeout(() => resolve(null), 200);
+        watchdog.unref?.();
+      });
       const winner = await Promise.race([
         searchP.then((v) => ({ ok: true as const, v })),
         delayP.then(() => ({ ok: false as const })),
-      ]);
+      ]).finally(() => clearTimeout(watchdog));
       if (winner.ok && winner.v.length > 0) {
         messages = [{ role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` }, ...messages];
       }
@@ -285,8 +305,13 @@ export function createApp(deps: AppDeps = {}): Hono {
     lora_adapter: null,
   };
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
+  const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
+  const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
 
-  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner }));
+  const inventory = new ModelInventory({});
+  inventory.start();
+
+  app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner, routing: { recommendations: () => inventory.recommendations(), apply: (id) => inventory.apply(id), dismiss: (id) => inventory.dismiss(id) } }));
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
@@ -444,10 +469,88 @@ export function createApp(deps: AppDeps = {}): Hono {
 
     // Cloud routing resolution and privacy hard-guard (before cache).
     const explain = c.req.header("X-ControlPlane-Explain") === "true";
+    // TierRouter synchronous resolution (zero I/O warm path).
+    const gpuSnap = gpuGuard.getSnapshot();
+    const gpuGuardState: GpuState = gpuSnap.effectiveState ?? gpuSnap.state;
+    const gpuStale = gpuSnap.isStale === true;
+    const t1Saturated = t1Guard.isSaturated();
+    const tierResolve = resolveTierSynchronous(
+      body.model,
+      { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
+      gpuGuardState,
+      {
+        explicitEffort: body.reasoning_effort as "low" | "medium" | "high" | "none" | undefined,
+        forceTier: undefined,
+        allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true",
+        privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy),
+      },
+      gpuStale,
+      t1Saturated,
+    );
+
+    // Privacy hard-guard (before cache).
+    if (tierResolve.blockReason) {
+      c.header("Retry-After", String(tierResolve.retryAfterSec ?? 5));
+      if (explain) {
+        c.header("X-Rora-Tier", tierResolve.tier);
+        c.header("X-Rora-Route-Reason", tierResolve.routeReason);
+        c.header("X-Rora-Effort", tierResolve.effectiveEffort ?? "");
+      }
+      return c.json({ error: { message: `local_only blocked: ${tierResolve.blockReason}`, type: "upstream_error", code: tierResolve.blockReason } }, 503);
+    }
+    if (tierResolve.privacyGuard === "blocked_local_only") {
+      return c.json({ error: { message: "Privacy local_only: cloud sends blocked", type: "invalid_request_error", code: "privacy_local_only" } }, 400);
+    }
+    if (tierResolve.privacyGuard === "blocked_gpu_busy") {
+      return c.json({ error: { message: "GpuGuard BUSY with local_only privacy", type: "upstream_error", code: "local_only_gpu_busy" } }, 503);
+    }
+
+    // A delegated /v1/messages request and all its attempts share one slot.
+    if (inFlight >= maxInFlight) {
+      return c.json({ error: { type: "upstream_error", code: "server_overloaded", message: "Server overloaded" } }, 503, { "Retry-After": "1" });
+    }
+    inFlight++;
+    let released = false;
+    const releaseSlot = () => {
+      if (released) return;
+      released = true;
+      inFlight--;
+    };
+    let streamOwnsSlot = false;
+    let t1Lease: T1Lease | null = null;
+    try {
+    if (tierResolve.tier === "T1") {
+      t1Lease = t1Guard.tryAcquire();
+      if (!t1Lease) {
+        if (plan.privacy === "local_only") {
+          c.header("Retry-After", "2");
+          return c.json({ error: { message: "local_only blocked: local_only_t1_busy", type: "upstream_error", code: "local_only_t1_busy" } }, 503);
+        }
+        // traffico normale: scala a T2, header riflettono il tier reale.
+        tierResolve.tier = "T2";
+        tierResolve.routeReason = `${tierResolve.routeReason} → T1 lease unavailable, scale to T2`;
+      }
+    }
+
+    // Egress guard (difesa in profondità): upstream locale deve essere loopback per local_only.
+    if (plan.privacy === "local_only" || body.local_only) {
+      const localUpstream = (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim();
+      if (localUpstream.toLowerCase() !== "none") {
+        try {
+          assertLoopbackUrl(localUpstream);
+        } catch {
+          return c.json({ error: { message: "local_only blocked: local_only_egress_blocked", type: "upstream_error", code: "local_only_egress_blocked" } }, 503);
+        }
+      }
+    }
+
+    // Cloud routing resolution (only when no alias/tier override from router).
     const cloudRes = resolveCloudTarget(body.model);
     let privacyFallbackLocal = false;
     let isCloudRequest = false;
-    let resolvedModel = resolveUpstreamModel(body.model, plan.path);
+    let resolvedModel = tierResolve.selectedModel ?? resolveUpstreamModel(body.model, plan.path);
+    const effectiveEffort = tierResolve.effectiveEffort ?? body.reasoning_effort ?? null;
+    const routeReason = tierResolve.routeReason;
     if (cloudRes.kind !== "none") {
       if (plan.privacy === "redact" || body.local_only) {
         privacyFallbackLocal = true;
@@ -492,13 +595,19 @@ export function createApp(deps: AppDeps = {}): Hono {
     const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
     const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
     const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
-    const generation = { model: resolvedModel, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    const generation = { model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
     const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
+    // Inject tier routing headers
+    if (explain) {
+      c.header("X-Rora-Tier", tierResolve.tier);
+      c.header("X-Rora-Route-Reason", routeReason);
+      c.header("X-Rora-Effort", effectiveEffort ?? "");
+    }
     const eligible = !privateRequest && !hasTools && !body.stream && lastUser;
     cacheStatus = privateRequest ? "BYPASS_PRIVACY" : eligible ? "MISS" : "BYPASS";
     if (eligible) stage("cache");
     const cacheKey = eligible ? canonicalCacheKey({
-      effectiveProvider: providerLabel, effectiveModel: resolvedModel, privacyMode: plan.privacy
+      effectiveProvider: providerLabel, effectiveModel: resolvedModel, effectiveEffort: effectiveEffort ?? undefined, privacyMode: plan.privacy
     }, { ...generation, messages:body.messages, app_id:body.app_id, user:body.user, sessionId }) : null;
     const id = c.req.header("idempotency-key");
     const idemKey = cacheKey && id ? cacheKey+":"+id : null;
@@ -532,11 +641,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       const provider = new ObsidianMemoryProvider(vaultPath);
       const query = prompt.replace(VAULT_RE, " ").trim() || prompt;
       const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
-      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const delayP = new Promise<null>((resolve) => {
+        watchdog = setTimeout(() => resolve(null), 200);
+        watchdog.unref?.();
+      });
       const winner = await Promise.race([
         searchP.then((v) => ({ ok: true as const, v })),
         delayP.then(() => ({ ok: false as const })),
-      ]);
+      ]).finally(() => clearTimeout(watchdog));
       if (winner.ok && winner.v.length > 0) {
         messages = [
           { role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` },
@@ -556,9 +669,11 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
+    // Route all SSE through the bounded relay; retain the legacy JSON path.
+    if (!body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && !privateRequest) {
     const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { ...generation, messages };
+    const upstreamReq = { ...generation, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
     stage("executor");
     if (!breaker.allow()) {
       abort.dispose();
@@ -597,66 +712,6 @@ export function createApp(deps: AppDeps = {}): Hono {
       return null;
     }
     try {
-      if (body.stream) {
-        const up = await selectedEngine.chatStream(upstreamReq, abort.signal);
-        abort.dispose();
-        breaker.recordSuccess();
-        const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
-        if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
-        if (explain) {
-          streamHeaders["X-Rora-Path"] = plan.path;
-          streamHeaders["X-Rora-Model"] = resolvedModel;
-          streamHeaders["X-Rora-Provider"] = providerLabel;
-        }
-        const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
-        rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
-        const src = up.body as unknown as ReadableStream<Uint8Array>;
-        let closed = false;
-        const events = new ToolEvents();
-        const reader = src.getReader();
-        const stream = new ReadableStream<Uint8Array>({
-          async pull(ctrl) {
-            let chunk: Awaited<ReturnType<typeof reader.read>>;
-            try {
-              chunk = await reader.read();
-            } catch (error) {
-              if (closed) return;
-              closed = true;
-              receipts.finish?.("ambiguous");
-              rec.error = "upstream_stream_error";
-              ctrl.error(error);
-              return;
-            }
-            if (closed) return;
-            try {
-              if (chunk.done) {
-                registry.publish(events.finish(), resolvedModel, body.messages);
-                receipts.finish?.("resolved");
-                rec.stream_complete_ms = performance.now() - t0;
-                closed = true;
-                ctrl.close();
-              } else {
-                events.feed(chunk.value);
-                ctrl.enqueue(chunk.value);
-              }
-            } catch (error) {
-              closed = true;
-              receipts.finish?.("ambiguous");
-              rec.error = error instanceof Error && error.message === "truncated_stream"
-                ? "truncated_stream" : "invalid_tool_call_id";
-              ctrl.close();
-              await reader.cancel().catch(() => undefined);
-            }
-          },
-          async cancel(reason) {
-            closed = true;
-            receipts.finish?.("ambiguous");
-            rec.error = "client_cancelled";
-            await reader.cancel(reason).catch(() => undefined);
-          },
-        });
-        return new Response(stream, { status: 200, headers: streamHeaders });
-      }
       const completion = await selectedEngine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
@@ -709,6 +764,239 @@ export function createApp(deps: AppDeps = {}): Hono {
       const status = aborted || msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
       const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
       return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
+    }
+    }
+    stage("executor");
+    const first = { tier: tierResolve.tier, engine: selectedEngine, model: resolvedModel, provider: providerLabel };
+    const attempts = [first];
+    if (!privateRequest && !receipts.tracked && !isCloudRequest && process.env.RORA_CLOUD_FALLBACK === "true" && first.tier !== "T0") {
+      const targets = getCloudFallbacks();
+      for (const tier of ["T2", "T3"] as const) {
+        if (tier <= first.tier) continue;
+        const target = targets.find(x => x.model.endsWith(":free") === (tier === "T2"));
+        if (target) attempts.push({ tier, engine: createCloudEngine(target), model: target.model, provider: target.provider });
+      }
+    }
+    for (const attempt of attempts) {
+      const { tier, engine, model: resolvedModel, provider: providerLabel } = attempt;
+      const breaker = getBreaker(engine.name);
+      if (c.req.raw.signal.aborted) {
+        return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+      }
+      // Routing already reserved T1. Never carry that slot into a fallback.
+      if (!breaker.allow()) {
+        t1Lease?.release();
+        t1Lease = null;
+        if (attempt !== attempts[attempts.length - 1]) continue;
+        receipts.finish?.("retry");
+        return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503 as ContentfulStatusCode);
+      }
+      const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+      let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let transferred = false;
+      const upstream = new AbortController();
+      let preTtftExpired = false;
+      try {
+        const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
+        const upstreamReq = { ...payload, model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
+        if (explain) {
+          c.header("X-Rora-Tier", tier);
+          c.header("X-Rora-Effort", appliedEffort);
+        }
+        abort.signal.throwIfAborted();
+        if (body.stream) {
+          timer = setTimeout(() => {
+            preTtftExpired = true;
+            upstream.abort();
+          }, deps.preTtftTimeoutMs ?? 15000);
+          timer.unref?.();
+          const signal = AbortSignal.any([abort.signal, upstream.signal]);
+          const up = await engine.chatStream(upstreamReq, signal);
+          const reader = (up.body as unknown as ReadableStream<Uint8Array>).getReader();
+          pending = reader;
+          // Legacy pass-through commits headers immediately and buffers zero bytes.
+          // Guarded dispatch must validate a bounded prefix before it can fail over.
+          const passThrough = !deps.gpuGuard && !deps.t1Guard && !t1Lease &&
+            deps.preTtftTimeoutMs === undefined && deps.maxPreTtftBytes === undefined &&
+            (!privateRequest || !isCloudRequest);
+          const prefix = passThrough ? [] : await readSsePrefix(reader, signal, deps.maxPreTtftBytes);
+          clearTimeout(timer);
+          signal.throwIfAborted();
+        breaker.recordSuccess();
+        const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
+        if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
+        if (explain) {
+          streamHeaders["X-Rora-Path"] = plan.path;
+          streamHeaders["X-Rora-Model"] = resolvedModel;
+          streamHeaders["X-Rora-Provider"] = providerLabel;
+        }
+        const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
+        rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
+        if (explain) {
+          streamHeaders["X-Rora-Tier"] = tier;
+          streamHeaders["X-Rora-Effort"] = appliedEffort;
+        }
+        const lease = t1Lease;
+        let index = 0, closed = false;
+        const events = new ToolEvents();
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        function finish(cancel = false, reason?: unknown) {
+          if (closed) return;
+          closed = true;
+          clearTimeout(idle);
+          signal.removeEventListener("abort", onAbort);
+          abort.dispose();
+          lease?.release();
+          releaseSlot();
+          if (cancel) {
+            upstream.abort();
+            void reader.cancel(reason).catch(() => {});
+          }
+        }
+        function onAbort() {
+          if (closed) return;
+          finish(true, signal.reason);
+          controller.error(signal.reason);
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            controller = ctrl;
+            signal.addEventListener("abort", onAbort, { once: true });
+          },
+          async pull(ctrl) {
+            let chunk: Awaited<ReturnType<typeof reader.read>>;
+            try {
+              if (index < prefix.length) {
+                chunk = { done: false, value: prefix[index++]! };
+              } else {
+                idle = setTimeout(() => {
+                  if (closed) return;
+                  const error = new Error("stream_idle_timeout");
+                  finish(true, error);
+                  rec.error = error.message;
+                  receipts.finish?.("ambiguous");
+                  ctrl.error(error);
+                }, deps.streamIdleTimeoutMs ?? 60_000);
+                idle.unref?.();
+                try { chunk = await reader.read(); } finally { clearTimeout(idle); }
+              }
+            } catch (error) {
+              if (closed) return;
+              finish(true, error);
+              receipts.finish?.("ambiguous");
+              rec.error = "upstream_stream_error";
+              ctrl.error(error);
+              return;
+            }
+            if (closed) return;
+            try {
+              if (chunk.done) {
+                registry.publish(events.finish(), resolvedModel, body.messages);
+                receipts.finish?.("resolved");
+                rec.stream_complete_ms = performance.now() - t0;
+                finish();
+                ctrl.close();
+              } else {
+                events.feed(chunk.value);
+                ctrl.enqueue(chunk.value);
+              }
+            } catch (error) {
+              finish(true, error);
+              receipts.finish?.("ambiguous");
+              rec.error = error instanceof Error && error.message === "truncated_stream"
+                ? "truncated_stream" : "invalid_tool_call_id";
+              ctrl.close();
+            }
+          },
+          cancel(reason) {
+            finish(true, reason);
+            receipts.finish?.("ambiguous");
+            rec.error = "client_cancelled";
+          },
+        }, { highWaterMark: 0 });
+        const response = new Response(stream, { status: 200, headers: streamHeaders });
+        transferred = true;
+        streamOwnsSlot = true;
+        t1Lease = null;
+        return response;
+      }
+      const completion = await engine.chat(upstreamReq, abort.signal);
+      breaker.recordSuccess();
+      recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
+      // Verifier + cascade recovery on the slow path when a fallback engine is configured.
+      const verifyMode = plan.verifier.mode;
+      const fallback = privateRequest || attempt !== first ? undefined : deps.fallbackEngine;
+      let final = completion;
+      stage("verifier");
+      if (!hasTools && !completionIds(completion).length && !body.stream && verifyMode === "deterministic" && fallback) {
+        const cascade = await executeWithCascade(
+          async () => completion.choices?.[0]?.message?.content ?? "",
+          async (reason) => {
+            const retry = await fallback.chat(upstreamReq, abort.signal);
+            return retry.choices?.[0]?.message?.content ?? "";
+          },
+          (content) => verifyResponse(content, verifyMode),
+        );
+        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
+      }
+      const ids = completionIds(final);
+      registry.publish(ids, resolvedModel, body.messages);
+      receipts.finish?.("resolved");
+      if (ids.length || attempt !== first || privateRequest) {
+        if (!privateRequest) cacheStatus = "BYPASS";
+      } else {
+        if (cacheKey) cache.set(cacheKey, final);
+        if (idemKey) idem.set(idemKey, final);
+      }
+      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
+      if (explain) {
+        c.header("X-Rora-Path", plan.path);
+        c.header("X-Rora-Privacy", plan.privacy);
+        c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
+        c.header("X-Rora-Model", resolvedModel);
+        c.header("X-Rora-Provider", providerLabel);
+        c.header("X-Rora-Variant", tuningPick.variant.variantId);
+      }
+      const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
+      return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
+      } catch (e) {
+        upstream.abort();
+        if (pending) void pending.cancel().catch(() => {});
+        const msg = String(e);
+        const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
+        const clientAbort = c.req.raw.signal.aborted;
+        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        if (!clientAbort && retry && (!status || status >= 500)) breaker.recordFailure();
+        if (!clientAbort && retry && attempt !== attempts[attempts.length - 1]) continue;
+        if (clientAbort) return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+        // Blocco 6A: v0.5-compatible upstream error mapping on the single unified dispatch.
+        let finalStatus: number; let code: string;
+        if (status) {
+          finalStatus = status;
+          code = "upstream_error";
+          if (e instanceof Error && "retryAfter" in e && typeof e.retryAfter === "string") {
+            c.header("Retry-After", e.retryAfter);
+          }
+        }
+        else if (abort.signal.aborted || msg.includes("timed out")) { finalStatus = 504; code = "upstream_timeout"; }
+        else if (preTtftExpired || /pre_ttft/.test(msg)) { finalStatus = 503; code = "upstream_error"; }
+        else { finalStatus = 502; code = "upstream_unavailable"; }
+        return c.json({ error: { message: msg || "Upstream unavailable", type: "upstream_error", code } }, finalStatus as ContentfulStatusCode);
+      } finally {
+        clearTimeout(timer);
+        if (!transferred) {
+          abort.dispose();
+          t1Lease?.release();
+          t1Lease = null;
+        }
+      }
+    }
+    return c.json({error:{message:"No upstream"}}, 503);
+    } finally {
+      t1Lease?.release();
+      if (!streamOwnsSlot) releaseSlot();
     }
     };
     const response = await handle();
@@ -784,14 +1072,17 @@ export function createApp(deps: AppDeps = {}): Hono {
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
     const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
     const roraHeaders: Record<string, string> = {};
-    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache"]) {
+    for (const h of ["x-rora-privacy-fallback", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort"]) {
       const v = up.headers.get(h);
       if (v) roraHeaders[h] = v;
     }
     if (up.status >= 400) {
+      const retryAfter = up.headers.get("Retry-After");
+      if (retryAfter) c.header("Retry-After", retryAfter);
       let message = "upstream_error";
       try {
-        const err = (await up.json()) as { error?: { message?: string } };
+        const err = (await up.json()) as { error?: { message?: string; code?: string } };
+        if (err?.error?.code === "server_overloaded") return c.json({ type: "error", error: err.error }, 503);
         if (err?.error?.message) message = err.error.message;
       } catch { /* keep default */ }
       return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode);
@@ -871,12 +1162,20 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
+    let routingRecommendations: unknown[] = [];
+    try {
+      routingRecommendations = await inventory.recommendations();
+    } catch {
+      /* keep empty on discovery failure */
+    }
+
     return c.json({
       service: "rora",
       version: "0.1.0-pre-alpha",
       uptime_s,
       started_at: new Date(STARTED_AT).toISOString(),
       components,
+      routing_recommendations: routingRecommendations,
     });
   });
 
@@ -971,7 +1270,7 @@ export function createApp(deps: AppDeps = {}): Hono {
 
   app.get("/ui", (c) => c.html(renderDashboardHtml(PACKAGE_VERSION)));
 
-  return app;
+  return Object.assign(app, { inFlightTotal: () => inFlight });
 }
 
 const app = createApp();

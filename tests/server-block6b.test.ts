@@ -1,0 +1,170 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createApp } from "../src/server";
+import { ollamaEngine } from "../src/adapters/routers/ollama";
+import { GpuGuard } from "../src/core/3-router/gpu-guard";
+import { T1ConcurrencyGuard } from "../src/core/3-router/t1-concurrency";
+
+const env = {
+  RORA_AUTH_REQUIRED: "false", SEMANTIC_ROUTER_URL: "", RORA_CLOUD_FALLBACK: "false",
+  OLLAMA_URL: "http://127.0.0.1:12301", RORA_CLOUD_FALLBACK_ORDER: "openai",
+  OPENAI_BASE_URL: "http://127.0.0.1:12302", OPENAI_MODEL: "mock:free", OPENAI_API_KEY: "test-only",
+};
+const saved = new Map<string, string | undefined>();
+beforeEach(() => {
+  for (const [key, value] of Object.entries(env)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+});
+afterEach(() => {
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+const frame = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n';
+const done = 'data: [DONE]\n\n';
+const chat = '/v1/chat/completions';
+const messages = '/v1/messages';
+
+function fixture(limit = 1) {
+  const gpuGuard = new GpuGuard({});
+  const t1 = new T1ConcurrencyGuard({ maxConcurrentT1: 4 });
+  const snapshot = gpuGuard.getSnapshot();
+  gpuGuard.getSnapshot = () => ({ ...snapshot, state: "IDLE", effectiveState: "IDLE", isStale: false });
+  const app = createApp({ ollama: ollamaEngine, gpuGuard, t1Guard: t1, maxInFlightTotal: limit,
+    maxPreTtftBytes: 96, streamIdleTimeoutMs: 30, preTtftTimeoutMs: 50 });
+  const post = (signal?: AbortSignal, path = chat, stream = true) => app.request(path, {
+    method: "POST", headers: { "content-type": "application/json" }, signal,
+    body: JSON.stringify({ model: "rora-worker", stream, max_tokens: 32, messages: [{ role: "user", content: "hi" }] }),
+  });
+  const idle = () => {
+    expect(t1.inFlight()).toBe(0);
+    expect(app.inFlightTotal()).toBe(0);
+  };
+  return { app, t1, post, idle };
+}
+
+function source(...chunks: string[]) {
+  const stats = { pulls: 0, cancels: 0, signal: undefined as AbortSignal | undefined };
+  function respond(signal?: AbortSignal | null) {
+    stats.signal = signal ?? undefined;
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        const chunk = chunks[stats.pulls++];
+        if (chunk !== undefined) ctrl.enqueue(new TextEncoder().encode(chunk));
+      },
+      cancel() { stats.cancels++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+  }
+  return { stats, respond };
+}
+
+for (const fallback of [false, true]) {
+  test(`pre-TTFT limit cancels upstream, fallback=${fallback}`, async () => {
+    const { post, idle, t1 } = fixture();
+    process.env.RORA_CLOUD_FALLBACK = String(fallback);
+    const first = source(":" + "x".repeat(55), "x".repeat(42) + "\n\n" + frame);
+    const slots: number[] = [];
+    using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      slots.push(t1.inFlight());
+      return slots.length === 1 ? first.respond(init?.signal) : new Response(frame + done);
+    });
+    const r = await post();
+    expect(first.stats.signal?.aborted).toBe(true);
+    expect(first.stats.cancels).toBe(1);
+    expect(slots).toEqual(fallback ? [1, 0] : [1]);
+    if (fallback) {
+      expect(r.status).toBe(200);
+      expect(await r.text()).toBe(frame + done);
+    } else {
+      expect(r.status).toBe(503);
+      expect((await r.json()).error.code).toBe("upstream_error");
+    }
+    idle();
+  });
+}
+
+test("coalesced tokens after TTFT do not count toward the prefix limit", async () => {
+  const { post, idle } = fixture();
+  const wire = frame.repeat(4) + done;
+  using fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(wire));
+  const r = await post();
+  expect(r.status).toBe(200);
+  expect(await r.text()).toBe(wire);
+  idle();
+});
+
+test("idle upstream after commit fails without failover", async () => {
+  const { post, idle } = fixture();
+  process.env.RORA_CLOUD_FALLBACK = "true";
+  const up = source(frame);
+  using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => up.respond(init?.signal));
+  const reader = (await post()).body!.getReader();
+  expect((await reader.read()).done).toBe(false);
+  const next = reader.read().then(() => "eof", e => String(e));
+  await Bun.sleep(50);
+  expect(up.stats.signal?.aborted).toBe(true);
+  expect(await next).toContain("stream_idle_timeout");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  idle();
+});
+
+for (const abort of [true, false]) {
+  test(`slow reader does not prefetch; immediate cleanup on ${abort ? "abort" : "cancel"}`, async () => {
+    const { post, idle, t1 } = fixture();
+    const client = new AbortController();
+    const up = source(frame, frame, done);
+    using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => up.respond(init?.signal));
+    const reader = (await post(client.signal)).body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await Bun.sleep(45);
+    expect(up.stats.pulls).toBe(1);
+    expect(t1.inFlight()).toBe(1);
+    if (abort) client.abort();
+    else await reader.cancel();
+    expect(up.stats.signal?.aborted).toBe(true);
+    expect(up.stats.cancels).toBe(1);
+    expect(up.stats.pulls).toBe(1);
+    idle();
+  });
+}
+
+test("global admission precedes T1 and fetch; capacity is reusable", async () => {
+  const { app, post, idle, t1 } = fixture(2);
+  using acquire = spyOn(t1, "tryAcquire");
+  using fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(frame + done));
+  const a = await post(), b = await post();
+  const busy = await post();
+  expect(busy.status).toBe(503);
+  expect(busy.headers.get("Retry-After")).toBe("1");
+  expect((await busy.json()).error.code).toBe("server_overloaded");
+  const delegated = await post(undefined, messages);
+  expect(delegated.status).toBe(503);
+  expect(delegated.headers.get("Retry-After")).toBe("1");
+  expect((await delegated.json()).error.code).toBe("server_overloaded");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(acquire).toHaveBeenCalledTimes(2);
+  expect(app.inFlightTotal()).toBe(2);
+  await a.body!.cancel();
+  await b.text();
+  idle();
+  const next = await post();
+  expect(next.status).toBe(200);
+  await next.text();
+  idle();
+});
+
+for (const stream of [false, true]) {
+  test(`messages delegates once and releases its slot, stream=${stream}`, async () => {
+    const { post, idle } = fixture();
+    using fetch = spyOn(globalThis, "fetch").mockImplementation(async () => stream ? new Response(frame + done) :
+      Response.json({ id: "mock", model: "mock", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    const r = await post(undefined, messages, stream);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("ok");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    idle();
+  });
+}

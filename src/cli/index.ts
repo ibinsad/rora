@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { classifyL0 } from "../core/2-planner/classifier";
 import { classifyL1 } from "../core/2-planner/l1-classifier";
-import { runSetup, restoreSetupBackup } from "./setup";
+import { runSetup, restoreSetupBackup, runRescan, runReview } from "./setup";
 import { runConnect } from "./connect";
 import { runUp } from "./up";
 
@@ -130,6 +130,14 @@ async function main(argv: string[]) {
       restoreSetupBackup(dir, json);
       process.exit(0);
     }
+    if (argv.includes("--rescan")) {
+      await runRescan({ dir, json });
+      process.exit(0);
+    }
+    if (argv.includes("--review")) {
+      await runReview({ dir, json, yes });
+      process.exit(0);
+    }
     const result = await runSetup({ dir, yes, json, detailed });
     if (!json) {
       const report = runDoctor();
@@ -173,7 +181,7 @@ async function main(argv: string[]) {
     const res = runPlan(prompt);
     console.log(JSON.stringify(res, null, 2));
   } else {
-    console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
+    console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
     process.exit(1);
   }
 }

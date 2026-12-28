@@ -1,0 +1,27 @@
+# RORA v0.6 routing config (zero secrets: model ids, patterns, env var names only).
+version: 1
+tiers:
+  principal:
+    binding: auto
+    default_effort: medium
+  local_gpu:
+    binding: auto
+  free:
+    binding: auto
+  low_cost:
+    binding: auto
+    enabled: false
+    daily_budget_usd: 2.0
+ranking:
+  principal:
+    - { pattern: "qwen.*|ornith.*", priority: 10 }
+    - { pattern: ".*", priority: 1 }
+  local_gpu:
+    - { pattern: ".*", priority: 1 }
+  free:
+    - { pattern: ".*", priority: 1 }
+  low_cost:
+    - { pattern: ".*", priority: 1 }
+rescan:
+  interval_hours: 6
+  max_recommendations: 50

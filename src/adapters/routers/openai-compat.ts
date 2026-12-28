@@ -8,7 +8,10 @@ export interface ChatMessage {
   tool_call_id?: string;
 }
 
+import { assertLoopbackUrl } from "../../core/0-gateway/resilience";
+
 export interface ChatRequest {
+  loopbackOnly?: boolean;
   model?: string;
   messages: ChatMessage[];
   stream?: boolean;
@@ -75,10 +78,14 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
   const url = () => buildChatCompletionsUrl(process.env[urlEnv] ?? defaultUrl);
   const post = (req: ChatRequest, stream: boolean, signal?: AbortSignal) => {
     const localKey = urlEnv === "OLLAMA_URL" ? resolveLocalApiKey() : undefined;
-    return fetch(url(), {
+    const { loopbackOnly, ...request } = req;
+    const endpoint = url();
+    if (loopbackOnly) assertLoopbackUrl(endpoint);
+    return fetch(endpoint, {
+      redirect: "error",
       method: "POST",
       headers: localKey ? { "content-type": "application/json", authorization: `Bearer ${localKey}` } : { "content-type": "application/json" },
-      body: JSON.stringify({ ...req, stream }),
+      body: JSON.stringify({ ...request, stream }),
       signal,
     });
   };
@@ -101,12 +108,12 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
     },
     async chat(req: ChatRequest, signal?: AbortSignal): Promise<ChatCompletion> {
       const r = await post(req, false, signal);
-      if (!r.ok) throw new Error(`upstream ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
       return (await r.json()) as ChatCompletion;
     },
     async chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response> {
       const r = await post(req, true, signal);
-      if (!r.ok) throw new Error(`upstream ${r.status}`);
+      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
       return r;
     },
   };

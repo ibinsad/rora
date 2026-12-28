@@ -157,6 +157,7 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
               startMessage();
               finishMessage();
               while (out.length > 0) controller.enqueue(out.shift()!);
+              await reader.cancel();
               controller.close();
               return;
             }
@@ -179,5 +180,5 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
     async cancel() {
       await reader.cancel();
     },
-  });
+  }, { highWaterMark: 0 });
 }
