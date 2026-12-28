@@ -162,6 +162,9 @@ export interface AppDeps {
   obsidianVaultPath?: string;
   upstreamTimeoutMs?: number;
   preTtftTimeoutMs?: number;
+  maxPreTtftBytes?: number;
+  streamIdleTimeoutMs?: number;
+  maxInFlightTotal?: number;
   hitlStore?: HitlSessionStore;
   director?: LocalDirectorSupervisor;
   apps?: AppGrant[];
@@ -176,8 +179,10 @@ export interface AppDeps {
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
 
-export function createApp(deps: AppDeps = {}): Hono {
+export function createApp(deps: AppDeps = {}) {
   const app = new Hono();
+  const maxInFlight = Math.max(0, Math.floor(deps.maxInFlightTotal ?? 64));
+  let inFlight = 0;
   const breakers = new Map<string, CircuitBreaker>();
 
   const director = deps.director ?? new LocalDirectorSupervisor((process.env.DIRECTOR_MODE ?? "learning") as DirectorMode);
@@ -226,11 +231,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       const provider = new ObsidianMemoryProvider(vaultPath);
       const query = input.prompt.replace(VAULT_RE, " ").trim() || input.prompt;
       const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
-      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const delayP = new Promise<null>((resolve) => {
+        watchdog = setTimeout(() => resolve(null), 200);
+        watchdog.unref?.();
+      });
       const winner = await Promise.race([
         searchP.then((v) => ({ ok: true as const, v })),
         delayP.then(() => ({ ok: false as const })),
-      ]);
+      ]).finally(() => clearTimeout(watchdog));
       if (winner.ok && winner.v.length > 0) {
         messages = [{ role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` }, ...messages];
       }
@@ -496,8 +505,20 @@ export function createApp(deps: AppDeps = {}): Hono {
       return c.json({ error: { message: "GpuGuard BUSY with local_only privacy", type: "upstream_error", code: "local_only_gpu_busy" } }, 503);
     }
 
-    // T1 lease acquisition (anti-race, stesso tick sincrono dopo tierRouter.route()).
+    // A delegated /v1/messages request and all its attempts share one slot.
+    if (inFlight >= maxInFlight) {
+      return c.json({ error: { type: "upstream_error", code: "server_overloaded", message: "Server overloaded" } }, 503, { "Retry-After": "1" });
+    }
+    inFlight++;
+    let released = false;
+    const releaseSlot = () => {
+      if (released) return;
+      released = true;
+      inFlight--;
+    };
+    let streamOwnsSlot = false;
     let t1Lease: T1Lease | null = null;
+    try {
     if (tierResolve.tier === "T1") {
       t1Lease = t1Guard.tryAcquire();
       if (!t1Lease) {
@@ -510,7 +531,6 @@ export function createApp(deps: AppDeps = {}): Hono {
         tierResolve.routeReason = `${tierResolve.routeReason} → T1 lease unavailable, scale to T2`;
       }
     }
-    try {
 
     // Egress guard (difesa in profondità): upstream locale deve essere loopback per local_only.
     if (plan.privacy === "local_only" || body.local_only) {
@@ -621,11 +641,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       const provider = new ObsidianMemoryProvider(vaultPath);
       const query = prompt.replace(VAULT_RE, " ").trim() || prompt;
       const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
-      const delayP = new Promise<null>((r) => setTimeout(() => r(null), 200));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const delayP = new Promise<null>((resolve) => {
+        watchdog = setTimeout(() => resolve(null), 200);
+        watchdog.unref?.();
+      });
       const winner = await Promise.race([
         searchP.then((v) => ({ ok: true as const, v })),
         delayP.then(() => ({ ok: false as const })),
-      ]);
+      ]).finally(() => clearTimeout(watchdog));
       if (winner.ok && winner.v.length > 0) {
         messages = [
           { role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` },
@@ -645,8 +669,8 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
 
-    // Preserve legacy pass-through when tier guards are not configured.
-    if (!deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && (!privateRequest || (body.stream && !isCloudRequest))) {
+    // Route all SSE through the bounded relay; retain the legacy JSON path.
+    if (!body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && !privateRequest) {
     const breaker = getBreaker(selectedEngine.name);
     const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
     const upstreamReq = { ...generation, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
@@ -688,66 +712,6 @@ export function createApp(deps: AppDeps = {}): Hono {
       return null;
     }
     try {
-      if (body.stream) {
-        const up = await selectedEngine.chatStream(upstreamReq, abort.signal);
-        abort.dispose();
-        breaker.recordSuccess();
-        const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
-        if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
-        if (explain) {
-          streamHeaders["X-Rora-Path"] = plan.path;
-          streamHeaders["X-Rora-Model"] = resolvedModel;
-          streamHeaders["X-Rora-Provider"] = providerLabel;
-        }
-        const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
-        rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
-        const src = up.body as unknown as ReadableStream<Uint8Array>;
-        let closed = false;
-        const events = new ToolEvents();
-        const reader = src.getReader();
-        const stream = new ReadableStream<Uint8Array>({
-          async pull(ctrl) {
-            let chunk: Awaited<ReturnType<typeof reader.read>>;
-            try {
-              chunk = await reader.read();
-            } catch (error) {
-              if (closed) return;
-              closed = true;
-              receipts.finish?.("ambiguous");
-              rec.error = "upstream_stream_error";
-              ctrl.error(error);
-              return;
-            }
-            if (closed) return;
-            try {
-              if (chunk.done) {
-                registry.publish(events.finish(), resolvedModel, body.messages);
-                receipts.finish?.("resolved");
-                rec.stream_complete_ms = performance.now() - t0;
-                closed = true;
-                ctrl.close();
-              } else {
-                events.feed(chunk.value);
-                ctrl.enqueue(chunk.value);
-              }
-            } catch (error) {
-              closed = true;
-              receipts.finish?.("ambiguous");
-              rec.error = error instanceof Error && error.message === "truncated_stream"
-                ? "truncated_stream" : "invalid_tool_call_id";
-              ctrl.close();
-              await reader.cancel().catch(() => undefined);
-            }
-          },
-          async cancel(reason) {
-            closed = true;
-            receipts.finish?.("ambiguous");
-            rec.error = "client_cancelled";
-            await reader.cancel(reason).catch(() => undefined);
-          },
-        });
-        return new Response(stream, { status: 200, headers: streamHeaders });
-      }
       const completion = await selectedEngine.chat(upstreamReq, abort.signal);
       abort.dispose();
       breaker.recordSuccess();
@@ -831,6 +795,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let transferred = false;
+      const upstream = new AbortController();
       let preTtftExpired = false;
       try {
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
@@ -841,16 +806,21 @@ export function createApp(deps: AppDeps = {}): Hono {
         }
         abort.signal.throwIfAborted();
         if (body.stream) {
-          const deadline = new AbortController();
           timer = setTimeout(() => {
             preTtftExpired = true;
-            deadline.abort();
+            upstream.abort();
           }, deps.preTtftTimeoutMs ?? 15000);
-          const signal = AbortSignal.any([abort.signal, deadline.signal]);
+          timer.unref?.();
+          const signal = AbortSignal.any([abort.signal, upstream.signal]);
           const up = await engine.chatStream(upstreamReq, signal);
           const reader = (up.body as unknown as ReadableStream<Uint8Array>).getReader();
           pending = reader;
-          const prefix = await readSsePrefix(reader, signal);
+          // Legacy pass-through commits headers immediately and buffers zero bytes.
+          // Guarded dispatch must validate a bounded prefix before it can fail over.
+          const passThrough = !deps.gpuGuard && !deps.t1Guard && !t1Lease &&
+            deps.preTtftTimeoutMs === undefined && deps.maxPreTtftBytes === undefined &&
+            (!privateRequest || !isCloudRequest);
+          const prefix = passThrough ? [] : await readSsePrefix(reader, signal, deps.maxPreTtftBytes);
           clearTimeout(timer);
           signal.throwIfAborted();
         breaker.recordSuccess();
@@ -871,16 +841,23 @@ export function createApp(deps: AppDeps = {}): Hono {
         let index = 0, closed = false;
         const events = new ToolEvents();
         let controller!: ReadableStreamDefaultController<Uint8Array>;
-        function finish() {
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        function finish(cancel = false, reason?: unknown) {
           if (closed) return;
           closed = true;
+          clearTimeout(idle);
           signal.removeEventListener("abort", onAbort);
           abort.dispose();
           lease?.release();
+          releaseSlot();
+          if (cancel) {
+            upstream.abort();
+            void reader.cancel(reason).catch(() => {});
+          }
         }
         function onAbort() {
-          finish();
-          void reader.cancel().catch(() => {});
+          if (closed) return;
+          finish(true, signal.reason);
           controller.error(signal.reason);
         }
         const stream = new ReadableStream<Uint8Array>({
@@ -891,10 +868,23 @@ export function createApp(deps: AppDeps = {}): Hono {
           async pull(ctrl) {
             let chunk: Awaited<ReturnType<typeof reader.read>>;
             try {
-              chunk = index < prefix.length ? { done:false, value:prefix[index++]! } : await reader.read();
+              if (index < prefix.length) {
+                chunk = { done: false, value: prefix[index++]! };
+              } else {
+                idle = setTimeout(() => {
+                  if (closed) return;
+                  const error = new Error("stream_idle_timeout");
+                  finish(true, error);
+                  rec.error = error.message;
+                  receipts.finish?.("ambiguous");
+                  ctrl.error(error);
+                }, deps.streamIdleTimeoutMs ?? 60_000);
+                idle.unref?.();
+                try { chunk = await reader.read(); } finally { clearTimeout(idle); }
+              }
             } catch (error) {
               if (closed) return;
-              finish();
+              finish(true, error);
               receipts.finish?.("ambiguous");
               rec.error = "upstream_stream_error";
               ctrl.error(error);
@@ -913,23 +903,22 @@ export function createApp(deps: AppDeps = {}): Hono {
                 ctrl.enqueue(chunk.value);
               }
             } catch (error) {
-              finish();
+              finish(true, error);
               receipts.finish?.("ambiguous");
               rec.error = error instanceof Error && error.message === "truncated_stream"
                 ? "truncated_stream" : "invalid_tool_call_id";
               ctrl.close();
-              await reader.cancel().catch(() => undefined);
             }
           },
-          async cancel(reason) {
-            finish();
+          cancel(reason) {
+            finish(true, reason);
             receipts.finish?.("ambiguous");
             rec.error = "client_cancelled";
-            await reader.cancel(reason).catch(() => undefined);
           },
-        });
+        }, { highWaterMark: 0 });
         const response = new Response(stream, { status: 200, headers: streamHeaders });
         transferred = true;
+        streamOwnsSlot = true;
         t1Lease = null;
         return response;
       }
@@ -973,6 +962,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
       } catch (e) {
+        upstream.abort();
         if (pending) void pending.cancel().catch(() => {});
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
@@ -1004,7 +994,10 @@ export function createApp(deps: AppDeps = {}): Hono {
       }
     }
     return c.json({error:{message:"No upstream"}}, 503);
-    } finally { t1Lease?.release(); }
+    } finally {
+      t1Lease?.release();
+      if (!streamOwnsSlot) releaseSlot();
+    }
     };
     const response = await handle();
     const last = active;
@@ -1084,9 +1077,12 @@ export function createApp(deps: AppDeps = {}): Hono {
       if (v) roraHeaders[h] = v;
     }
     if (up.status >= 400) {
+      const retryAfter = up.headers.get("Retry-After");
+      if (retryAfter) c.header("Retry-After", retryAfter);
       let message = "upstream_error";
       try {
-        const err = (await up.json()) as { error?: { message?: string } };
+        const err = (await up.json()) as { error?: { message?: string; code?: string } };
+        if (err?.error?.code === "server_overloaded") return c.json({ type: "error", error: err.error }, 503);
         if (err?.error?.message) message = err.error.message;
       } catch { /* keep default */ }
       return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode);
@@ -1274,7 +1270,7 @@ export function createApp(deps: AppDeps = {}): Hono {
 
   app.get("/ui", (c) => c.html(renderDashboardHtml(PACKAGE_VERSION)));
 
-  return app;
+  return Object.assign(app, { inFlightTotal: () => inFlight });
 }
 
 const app = createApp();
