@@ -9,6 +9,9 @@ import { classifyL1 } from "../core/2-planner/l1-classifier";
 import { runSetup, restoreSetupBackup, runRescan, runReview } from "./setup";
 import { runConnect } from "./connect";
 import { runUp } from "./up";
+import { runSmokeTest } from "./smoke-test";
+import { runDoctor as runDoctorAsync } from "./doctor";
+import type { DoctorOptions } from "./doctor";
 
 interface DoctorReport {
   bun_version: string;
@@ -89,10 +92,22 @@ export function formatDoctor(report: DoctorReport): string {
 async function main(argv: string[]) {
   const cmd = argv[2];
   if (cmd === "doctor") {
-    const report = runDoctor();
-    console.log(formatDoctor(report));
-    const coreCorrupt = report.configs.some((c) => c.status === "corrupt");
-    process.exit(coreCorrupt ? 1 : 0);
+    const opts: DoctorOptions = {};
+    for (const arg of argv.slice(4)) {
+      if (arg.startsWith("--format=")) opts.format = arg.slice("--format=".length) as DoctorOptions["format"];
+      if (arg === "--emit-patch") opts.emitPatch = true;
+      if (arg === "--probe-loopback") opts.probeLoopback = true;
+      if (arg.startsWith("--probe-port=")) {
+        const p = Number(arg.slice("--probe-port=".length));
+        opts.probePorts = (opts.probePorts ?? []).concat(p);
+      }
+      if (arg.startsWith("--exclude-port=")) {
+        const p = Number(arg.slice("--exclude-port=".length));
+        opts.excludePorts = (opts.excludePorts ?? []).concat(p);
+      }
+    }
+    const exitCode = await runDoctorAsync(process.cwd(), opts);
+    process.exit(exitCode);
   } else if (cmd === "init") {
     const dirIdx = argv.indexOf("--dir");
     const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
@@ -159,6 +174,25 @@ async function main(argv: string[]) {
     }
     const res = runPlan(prompt);
     console.log(JSON.stringify(res, null, 2));
+  } else if (cmd === "smoke-test") {
+    const targetIdx = argv.indexOf("--target");
+    const target = targetIdx >= 0 ? argv[targetIdx + 1] : undefined;
+    const checkTools = argv.includes("--check-tools");
+    const checkStream = argv.includes("--check-stream");
+    const emitPatch = argv.includes("--emit-patch");
+    const format = argv.includes("--format=json") ? "json" : "text";
+    if (!target) {
+      console.error("usage: rora smoke-test --target <id|port> [--check-tools] [--check-stream] [--emit-patch] [--format json|text]");
+      process.exit(1);
+    }
+    const report = await runSmokeTest(target, { checkTools, checkStream, emitPatch });
+    if (format === "json") {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      for (const c of report.checks) {
+        console.log(`${c.name}: ${c.status}`);
+      }
+    }
   } else {
     console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
     process.exit(1);
