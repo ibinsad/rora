@@ -1,15 +1,17 @@
-import { readdir, mkdir, writeFile, stat } from "node:fs/promises";
+import { readdir, mkdir, writeFile, stat, realpath, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const LMSTUDIO_URL = process.env.LMSTUDIO_URL ?? "http://127.0.0.1:1234";
-const HF_API = "https://huggingface.co/api/models";
 const MAX_ADAPTER_BYTES = 500 * 1024 * 1024; // 500 MB
 
 /** Resolve the adapter cache from the current working directory at call time. */
 function loraCacheDir(): string {
   return join(process.cwd(), ".loras");
 }
+
+async function real(p: string): Promise<string> { try { return await realpath(p); } catch { return p; } }
 
 export interface LocalModel { id: string; object?: string }
 
@@ -35,25 +37,28 @@ export function extractFamilyKeyword(modelId: string): string {
   return family && family.length > 0 ? family : "unknown";
 }
 
-/** Search HuggingFace for LoRA adapters matching a family keyword. */
-export async function findAdaptersForKeyword(keyword: string): Promise<Array<{ repo_id: string; url: string }>> {
-  const url = `${HF_API}?search=${encodeURIComponent(keyword)}&filter=adapter&sort=downloads&limit=10`;
-  const data = await fetchJson<Array<{ id: string; downloads: number }>>(url);
-  return (data ?? [])
-    .filter((m) => typeof m.id === "string" && m.id.includes("/"))
-    .map((m) => ({
-      repo_id: m.id,
-      url: `https://huggingface.co/${m.id}/resolve/main/adapter_model.safetensors`,
-    }));
-}
-
 export interface CachedAdapter {
   repo_id: string;
   path: string;
   bytes: number;
+  /** Always false until an explicit local verification pass marks it true. */
+  verified: false;
+  /** Resolved real path (symlink-safe) of the adapter file. */
+  realpath: string;
+  /** SHA-256 fingerprint of the adapter file content. */
+  hash: string;
+}
+
+/**
+ * Search HuggingFace for LoRA adapters matching a family keyword.
+ * Zero-HF: intentionally returns an empty list and makes no network call.
+ */
+export async function findAdaptersForKeyword(keyword: string): Promise<Array<{ repo_id: string; url: string }>> {
+  return [];
 }
 
 /** List adapters already cached under <cwd>/.loras without any network call. */
+
 export async function scanLocalAdapters(): Promise<CachedAdapter[]> {
   const root = loraCacheDir();
   let entries: string[];
@@ -73,7 +78,11 @@ export async function scanLocalAdapters(): Promise<CachedAdapter[]> {
       continue;
     }
     if (size === null) continue;
-    adapters.push({ repo_id: entry.split("__").join("/"), path: file, bytes: size });
+    const safeRepoId = sanitizeRepoId(entry);
+    const repoId = entry.split("__").join("/");
+    const realpath = await real(file);
+    const bytes = await readFile(file);
+    adapters.push({ repo_id: repoId, path: file, bytes: size, verified: false, realpath, hash: computeHash(bytes) });
   }
   return adapters;
 }
@@ -97,7 +106,7 @@ function validateRepoId(repoId: string): string | null {
   return sanitized.length > 0 ? sanitized : null;
 }
 
-export interface DownloadSuccess { ok: true; repo_id: string; path: string; bytes: number }
+export interface DownloadSuccess { ok: true; repo_id: string; path: string; bytes: number; verified: false; hash: string; realpath: string }
 export interface DownloadFailure { ok: false; error: string }
 export type DownloadResult = DownloadSuccess | DownloadFailure;
 
@@ -116,6 +125,25 @@ function isLoopbackUrl(raw: string): boolean {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   const host = parsed.hostname.toLowerCase();
   return host === "localhost" || host === "::1" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * Compute a SHA-256 fingerprint of the adapter bytes.
+ */
+export function computeHash(bytes: Uint8Array): string {
+  const hash = createHash("sha256");
+  hash.update(bytes);
+  return hash.digest("hex");
+}
+
+/**
+ * Assert that `raw` is a literal loopback URL. Throws when it is not, so
+ * callers never dispatch a smoke-test or download against a remote host.
+ */
+export function assertLiteralLoopbackUrl(raw: string): void {
+  if (!isLoopbackUrl(raw)) {
+    throw new Error(`refusing non-loopback URL: ${raw}`);
+  }
 }
 
 /**
@@ -151,7 +179,7 @@ export async function downloadAdapter(repoId: string, url: string): Promise<Down
   }
 
   await writeFile(dest, new Uint8Array(buffer));
-  return { ok: true, repo_id: repoId, path: dest, bytes: buffer.byteLength };
+  return { ok: true, repo_id: repoId, path: dest, bytes: buffer.byteLength, verified: false, hash: computeHash(new Uint8Array(buffer)), realpath: await real(dest) };
 }
 
 /** Check if a cached adapter file exists for a given repo ID. */

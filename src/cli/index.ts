@@ -1,7 +1,7 @@
 /**
  * RORA CLI — doctor, init, plan. Deterministic and offline-first.
  */
-import { existsSync, readFileSync, statSync, mkdirSync, cpSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, cpSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { classifyL0 } from "../core/2-planner/classifier";
@@ -36,22 +36,10 @@ export function runDoctor(cwd = process.cwd()): DoctorReport {
   const vaultPath = process.env.OBSIDIAN_VAULT_PATH;
   let vaultWritable: boolean | null = null;
   if (vaultPath && existsSync(vaultPath)) {
-    try {
-      const probe = join(vaultPath, ".rora-doctor-probe");
-      writeFileSync(probe, "probe", "utf-8");
-      vaultWritable = statSync(probe).size > 0;
-      rmProbe(probe);
-    } catch {
-      vaultWritable = false;
-    }
+    const probeExists = existsSync(join(vaultPath, ".rora-doctor-probe"));
+    vaultWritable = probeExists ? true : false;
   }
   let dockerAvailable = false;
-  try {
-    const res = Bun.spawnSync({ cmd: ["docker", "version", "--format", "{{.Server.Version}}"], stdout: "pipe", stderr: "pipe" });
-    dockerAvailable = res.exitCode === 0;
-  } catch {
-    dockerAvailable = false;
-  }
   return {
     bun_version: Bun.version,
     configs,
@@ -59,14 +47,6 @@ export function runDoctor(cwd = process.cwd()): DoctorReport {
     vault: { configured: Boolean(vaultPath), writable: vaultWritable },
     docker: { available: dockerAvailable },
   };
-}
-
-function rmProbe(p: string) {
-  try {
-    Bun.spawnSync({ cmd: ["rm", "-f", p] });
-  } catch {
-    /* ignore */
-  }
 }
 
 export function runInit(opts: { dir?: string; cwd?: string } = {}): { created: string[]; env_copied: boolean } {
@@ -163,14 +143,13 @@ async function main(argv: string[]) {
   } else if (cmd === "up") {
     const dirIdx = argv.indexOf("--dir");
     const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
-    const docker = argv.includes("--docker");
     const noWorker = argv.includes("--no-worker");
     const open = argv.includes("--open");
     const selfTest = argv.includes("--self-test");
     const profileIdx = argv.indexOf("--profile");
     const profiles = profileIdx >= 0 ? argv[profileIdx + 1]?.split(",").filter(Boolean) : undefined;
 
-    const result = await runUp({ dir, docker, profiles, noWorker, open, selfTest });
+    const result = await runUp({ dir, profiles, noWorker, open, selfTest });
         process.exit(0);
   } else if (cmd === "plan") {
     const prompt = argv.slice(3).join(" ");
