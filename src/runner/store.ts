@@ -281,6 +281,11 @@ export class JobStore {
     return (this.prep(`SELECT * FROM jobs WHERE job_id = ?`).get(jobId) as JobRow | null) ?? null;
   }
 
+  /** All jobs, oldest first (read-only inspection for `rora job list`). */
+  listJobs(): JobRow[] {
+    return this.prep(`SELECT * FROM jobs ORDER BY created_at, job_id`).all() as JobRow[];
+  }
+
   /** Acquire the lease: bumps the fencing token (monotonic) and returns it. */
   acquire(jobId: string, contractHash: string, leaseMs: number): number | null {
     const tx = this.db.transaction(() => {

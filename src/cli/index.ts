@@ -10,6 +10,7 @@ import { runSetup, restoreSetupBackup, runRescan, runReview } from "./setup";
 import { runConnect } from "./connect";
 import { runUp } from "./up";
 import { runSmokeTest } from "./smoke-test";
+import { runRunnerCommand, formatJobResult } from "./run";
 import { runDoctor as runDoctorAsync } from "./doctor";
 import type { DoctorOptions } from "./doctor";
 
@@ -187,6 +188,16 @@ async function main(argv: string[]) {
     }
     const report = await runSmokeTest(target, { checkTools, checkStream, emitPatch, format });
     process.exit(report.ok ? 0 : 2);
+  } else if (cmd === "run" || cmd === "job") {
+    const result = await runRunnerCommand(argv);
+    if (result.report && typeof result.report === "object" && "error" in (result.report as object)) {
+      console.error((result.report as { error: string }).error);
+    } else if (!argv.includes("--format=json")) {
+      console.log(formatJobResult(result));
+    } else {
+      console.log(JSON.stringify(result));
+    }
+    process.exit(result.exitCode);
   } else {
     console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
     process.exit(1);

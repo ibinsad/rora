@@ -247,6 +247,7 @@ export class JobEngine {
       let verifyFailed = false;
       for (const command of this.contract.verifyCommands) {
         const result = await this.verifier.run(command, { cwd: this.contract.workspacePath });
+        if (result.blockedReason) return this.terminal("BLOCKED", result.blockedReason);
         if (!result.ok) verifyFailed = true;
       }
       if (verifyFailed) {

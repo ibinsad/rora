@@ -42,6 +42,10 @@ export interface VerifyResult {
   durationMs: number;
   /** false when the command ran without a demonstrable OS sandbox. */
   isolated: boolean;
+  /** Set when the verifier refused to run (fail-closed reasons). */
+  blockedReason?: string;
+  /** "unknown" when the command ran without a demonstrated egress boundary. */
+  egressBoundary?: "loopback_only" | "unknown" | null;
 }
 
 export interface CommandVerifier {
