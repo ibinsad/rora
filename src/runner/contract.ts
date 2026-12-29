@@ -127,6 +127,12 @@ export const PersistentJobContractSchema = z
     verifierIsolation: VerifierIsolationSchema.default("strict_os_sandbox"),
     billing: BillingSchema.default("included"),
     billingConsent: z.boolean().default(false),
+    /** Operator-locked privacy profile: payg spend only allowed when this is true. */
+    privacyLock: z.boolean().default(false),
+    /** Local-only profile: payg spend only allowed when this is true. */
+    localOnly: z.boolean().default(false),
+    /** Zero-marginal-cost authorization for `billing: "included"` contracts. */
+    allowIncludedOnZeroMarginalCost: z.boolean().default(false),
     roles: RolesSchema,
     escalationChain: z.array(z.string().min(1)).min(1).max(8),
     limits: LimitsSchema,

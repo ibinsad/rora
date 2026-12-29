@@ -37,6 +37,7 @@ function contractFixture(overrides: Record<string, unknown> = {}): Record<string
     escalationChain: ["ops"],
     limits: { maxCostUsd: 0 },
     billingConsent: true,
+    allowIncludedOnZeroMarginalCost: true,
     verifyCommands: [{ name: "noop", argv: [process.execPath, "-e", "process.exitCode=0"], timeoutMs: 5000 }],
     ...overrides,
   };

@@ -11,6 +11,7 @@ function contract(overrides: Record<string, unknown> = {}) {
     workspacePath: "/root/ws",
     billing: "included",
     billingConsent: true,
+    allowIncludedOnZeroMarginalCost: true,
     roles: { planner: "p", executor: "e", reviewer: "r" },
     escalationChain: ["e"],
     limits: { maxCostUsd: 0 },
@@ -28,7 +29,7 @@ describe("pre-start policy", () => {
     expect(res.violations).toEqual([]);
   });
 
-  test("billing payg is never allowed", () => {
+  test("billing payg without a positive budget is rejected", () => {
     const res = evaluatePreStartPolicy({
       contract: contract({ billing: "payg", billingConsent: true }),
       canonicalRoot: "/root",
@@ -37,13 +38,40 @@ describe("pre-start policy", () => {
     expect(codes(res.violations)).toContain("payg_not_allowed");
   });
 
-  test("maxCostUsd > 0 is rejected (no PAYG)", () => {
+  test("payg with positive budget plus privacyLock and localOnly passes", () => {
+    const res = evaluatePreStartPolicy({
+      contract: contract({ billing: "payg", privacyLock: true, localOnly: true, limits: { maxCostUsd: 3 } }),
+      canonicalRoot: "/root",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.violations).toEqual([]);
+  });
+
+  test("payg with positive budget but missing privacy/local flags is rejected", () => {
+    const res = evaluatePreStartPolicy({
+      contract: contract({ billing: "payg", privacyLock: true, limits: { maxCostUsd: 3 } }),
+      canonicalRoot: "/root",
+    });
+    expect(res.ok).toBe(false);
+    expect(codes(res.violations)).toContain("payg_not_allowed");
+  });
+
+  test("positive budget with included billing requires payg", () => {
     const res = evaluatePreStartPolicy({
       contract: contract({ limits: { maxCostUsd: 3 } }),
       canonicalRoot: "/root",
     });
     expect(res.ok).toBe(false);
-    expect(codes(res.violations)).toContain("payg_not_allowed");
+    expect(codes(res.violations)).toContain("budget_requires_payg");
+  });
+
+  test("included billing requires the zero-marginal-cost authorization", () => {
+    const res = evaluatePreStartPolicy({
+      contract: contract({ allowIncludedOnZeroMarginalCost: false }),
+      canonicalRoot: "/root",
+    });
+    expect(res.ok).toBe(false);
+    expect(codes(res.violations)).toContain("included_requires_zero_marginal_cost");
   });
 
   test("included billing requires explicit consent", () => {

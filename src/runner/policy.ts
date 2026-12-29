@@ -21,6 +21,8 @@ import { computeContractHash, type PersistentJobContract } from "./contract";
 export type ViolationCode =
   | "payg_not_allowed"
   | "included_requires_consent"
+  | "included_requires_zero_marginal_cost"
+  | "budget_requires_payg"
   | "workspace_outside_root"
   | "workspace_not_absolute"
   | "protected_branch"
@@ -65,23 +67,35 @@ export function evaluatePreStartPolicy(input: PreStartPolicyInput): PolicyResult
   const violations: PolicyViolation[] = [];
 
   // 1) Billing / spend authorization.
+  //    payg is allowed ONLY with an explicit positive budget plus privacyLock
+  //    and localOnly profiles; included is allowed ONLY with explicit consent
+  //    plus the zero-marginal-cost authorization and a zero budget.
   if (contract.billing === "payg") {
+    if (contract.limits.maxCostUsd <= 0 || contract.privacyLock !== true || contract.localOnly !== true) {
+      violations.push({
+        code: "payg_not_allowed",
+        message: "billing 'payg' requires maxCostUsd > 0 with privacyLock and localOnly profiles",
+      });
+    }
+  } else if (contract.limits.maxCostUsd > 0) {
     violations.push({
-      code: "payg_not_allowed",
-      message: "billing 'payg' is never authorized for persistent jobs (maxCostUsd must be 0)",
+      code: "budget_requires_payg",
+      message: `limits.maxCostUsd ${contract.limits.maxCostUsd} requires billing 'payg'`,
     });
   }
-  if (contract.limits.maxCostUsd > 0) {
-    violations.push({
-      code: "payg_not_allowed",
-      message: `limits.maxCostUsd must be 0 (got ${contract.limits.maxCostUsd}); PAYG is not authorized`,
-    });
-  }
-  if (contract.billing === "included" && contract.billingConsent !== true) {
-    violations.push({
-      code: "included_requires_consent",
-      message: "billing 'included' requires explicit operator consent (billingConsent: true)",
-    });
+  if (contract.billing === "included") {
+    if (contract.billingConsent !== true) {
+      violations.push({
+        code: "included_requires_consent",
+        message: "billing 'included' requires explicit operator consent (billingConsent: true)",
+      });
+    }
+    if (contract.allowIncludedOnZeroMarginalCost !== true || contract.limits.maxCostUsd !== 0) {
+      violations.push({
+        code: "included_requires_zero_marginal_cost",
+        message: "billing 'included' requires allowIncludedOnZeroMarginalCost: true and maxCostUsd === 0",
+      });
+    }
   }
 
   // 2) Workspace must be absolute and inside the authorized canonical root.
