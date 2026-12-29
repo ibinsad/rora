@@ -6,21 +6,56 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertLiteralLoopbackUrl, scanLocalAdapters } from "../src/core/3-router/lora-scanner";
 
-describe("assertLiteralLoopbackUrl", () => {
-  test("accepts literal loopback IPv4 hosts", () => {
+describe("assertLiteralLoopbackUrl (strict literal)", () => {
+  test("accepts literal 127.0.0.1", () => {
     for (const url of [
       "http://127.0.0.1:9/adapter",
       "http://127.0.0.1/file.safetensors",
-      "http://localhost:9/x",
-      "http://127.0.0.1/", // hostname only is still loopback
+      "http://127.0.0.1/",
     ]) {
       expect(() => assertLiteralLoopbackUrl(url)).not.toThrow();
     }
   });
 
-  test("accepts IPv6 loopback ::1 and [::1]", () => {
-    expect(() => assertLiteralLoopbackUrl("http://[::1]:9/x")).not.toThrow();
-    
+  test("accepts literal [::1]", () => {
+    for (const url of [
+      "http://[::1]:9/x",
+      "http://[::1]/",
+    ]) {
+      expect(() => assertLiteralLoopbackUrl(url)).not.toThrow();
+    }
+  });
+
+  test("rejects localhost (only assertLoopbackUrl allows it)", () => {
+    expect(() => assertLiteralLoopbackUrl("http://localhost:9/x")).toThrow(/refusing non-literal-loopback/);
+    expect(() => assertLiteralLoopbackUrl("http://localhost/x")).toThrow(/refusing non-literal-loopback/);
+  });
+
+  test("rejects alternative numeric IP forms before and after parsing", () => {
+    for (const url of [
+      "http://127.0.0.2:9/x",     // alternative numeric
+      "http://127.1.1.1/x",       // shorthand IP
+      "http://127.1/x",          // shorthand IP (parses to 127.0.0.1)
+      "http://0x7f000001:9/x",   // hex IP
+      "http://2130706433/x",     // integer IP
+      "http://[::2]:9/x",        // non-loopback IPv6
+      "http://[::1%25eth0]:9/x", // zone id
+    ]) {
+      expect(() => assertLiteralLoopbackUrl(url)).toThrow();
+    }
+  });
+
+  test("rejects userinfo", () => {
+    expect(() => assertLiteralLoopbackUrl("http://user:pass@127.0.0.1:9/x")).toThrow(/refusing/);
+    expect(() => assertLiteralLoopbackUrl("http://127.0.0.1:9/x")).not.toThrow();
+  });
+
+  test("rejects fragments and non-HTTP(S) schemes", () => {
+    expect(() => assertLiteralLoopbackUrl("http://127.0.0.1:9/x#frag")).toThrow(/refusing/);
+    expect(() => assertLiteralLoopbackUrl("file:///etc/passwd")).toThrow();
+    expect(() => assertLiteralLoopbackUrl("ftp://127.0.0.1/x")).toThrow();
+    expect(() => assertLiteralLoopbackUrl("not a url")).toThrow();
+    expect(() => assertLiteralLoopbackUrl("")).toThrow();
   });
 
   test("rejects remote public URLs before any request", () => {
@@ -30,18 +65,8 @@ describe("assertLiteralLoopbackUrl", () => {
       "http://192.168.1.10/adapter_model.safetensors",
       "https://lmstudio.local:1234/v1/models",
     ]) {
-      expect(() => assertLiteralLoopbackUrl(url)).toThrow(/refusing non-loopback/);
+      expect(() => assertLiteralLoopbackUrl(url)).toThrow(/refusing/);
     }
-  });
-
-  test("rejects malformed URLs without throwing unexpectedly", () => {
-    expect(() => assertLiteralLoopbackUrl("not a url")).toThrow();
-    expect(() => assertLiteralLoopbackUrl("")).toThrow();
-  });
-
-  test("rejects file:// and other non-HTTP(S) schemes", () => {
-    expect(() => assertLiteralLoopbackUrl("file:///etc/passwd")).toThrow(/refusing non-loopback/);
-    expect(() => assertLiteralLoopbackUrl("ftp://127.0.0.1/x")).toThrow(/refusing non-loopback/);
   });
 });
 

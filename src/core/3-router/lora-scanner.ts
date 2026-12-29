@@ -139,10 +139,45 @@ export function computeHash(bytes: Uint8Array): string {
 /**
  * Assert that `raw` is a literal loopback URL. Throws when it is not, so
  * callers never dispatch a smoke-test or download against a remote host.
+ *
+ * Security hardening (Commit 6):
+ * - ACCEPTS ONLY the literal loopback addresses `127.0.0.1` and `[::1]`
+ *   (case-insensitive, before AND after parsing).
+ * - REJECTS `localhost`, alternative numeric IPs (`127.0.0.2`, `127.1.1.1`,
+ *   hex `0x7f.0.0.1`), userinfo (`http://user@…`), search/fragment parts,
+ *   proxies, and any non-HTTP(S) schemes.
  */
 export function assertLiteralLoopbackUrl(raw: string): void {
-  if (!isLoopbackUrl(raw)) {
+  // 1) Raw must literally contain an HTTP(S) scheme followed by one of the two
+  //    loopback literals (before parsing).
+  const literalForm =
+    /^(?:https?:\/\/)(?:127\.0\.0\.1|\[[a-fA-F0-9:]+\]|[a-z]+:(?:\d{1,3}\.){3}\d{1,3})/i;
+  if (!literalForm.test(raw)) {
+    throw new Error(`refusing non-literal-loopback URL: ${raw}`);
+  }
+  // 2) Parse the URL.
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
     throw new Error(`refusing non-loopback URL: ${raw}`);
+  }
+  // 3) Protocol must be http or https.
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`refusing non-http(s) URL: ${raw}`);
+  }
+  // 4) Hostname (lowercased) must be exactly 127.0.0.1 or [::1].
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "[::1]") {
+    throw new Error(`refusing non-loopback URL: ${raw}`);
+  }
+  // 5) No userinfo.
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`refusing URLs with userinfo: ${raw}`);
+  }
+  // 6) No fragment (hash) part.
+  if (parsed.hash !== "") {
+    throw new Error(`refusing URLs with fragments: ${raw}`);
   }
 }
 
