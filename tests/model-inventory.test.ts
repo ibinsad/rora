@@ -153,3 +153,59 @@ describe("auto tier binding and recommendations", () => {
     await inv.stop();
   });
 });
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+describe("OmniRoute poller opt-in", () => {
+  test("no omnirouteUrl: poll() and start() never fetch, stop() idempotent", async () => {
+    const dir = tempDir();
+    let fetchCalls = 0;
+    const inv = new ModelInventory({
+      dataDir: dir,
+      omnirouteUrl: "",
+      lmStudioBaseUrl: "http://127.0.0.1:1",
+      env: {},
+      timeoutMs: 200,
+      pollIntervalMs: 50,
+      fetchImpl: (async () => {
+        fetchCalls++;
+        throw new Error("must never be called without opt-in");
+      }) as unknown as typeof fetch,
+    });
+    await inv.poll();
+    expect(fetchCalls).toBe(0);
+    inv.start();
+    inv.start(); // idempotent
+    await inv.stop();
+    await inv.stop(); // idempotent
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("with omnirouteUrl: manual poll and timer poll fetch once each; stop() silences timer", async () => {
+    const dir = tempDir();
+    let fetchCalls = 0;
+    const inv = new ModelInventory({
+      dataDir: dir,
+      omnirouteUrl: "http://omni.test",
+      lmStudioBaseUrl: "http://127.0.0.1:1",
+      env: {},
+      timeoutMs: 200,
+      pollIntervalMs: 50,
+      fetchImpl: (async () => {
+        fetchCalls++;
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    await inv.poll();
+    expect(fetchCalls).toBe(1);
+    inv.start();
+    inv.start(); // idempotent: does not double the timer
+    await sleep(70);
+    expect(fetchCalls).toBe(2);
+    await inv.stop();
+    await sleep(70);
+    expect(fetchCalls).toBe(2);
+  });
+});

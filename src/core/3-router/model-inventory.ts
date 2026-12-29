@@ -155,6 +155,10 @@ export class ModelInventory {
   }
 
   async poll(): Promise<void> {
+    // Opt-in (Commit 2, Milestone A): the OmniRoute poller never runs and never
+    // fetches unless omnirouteUrl is explicitly configured. Local LM Studio
+    // scanning (scan()) is a separate path and is NOT gated by this flag.
+    if (!this.opts.omnirouteUrl) return;
     if (this.inFlight) return;
     this.inFlight = true;
     try {
@@ -180,9 +184,15 @@ export class ModelInventory {
   }
 
   start(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => void this.poll(), this.opts.pollIntervalMs);
-    this.timer.unref();
+    // Opt-in + idempotency (Commit 2, Milestone A): repeated start() calls are
+    // no-ops, and the OmniRoute poll timer is created only when omnirouteUrl is
+    // configured. With no URL configured start() still wires the local rescan
+    // timer but performs zero OmniRoute fetches.
+    if (this.timer || this.rescanTimer) return;
+    if (this.opts.omnirouteUrl) {
+      this.timer = setInterval(() => void this.poll(), this.opts.pollIntervalMs);
+      this.timer.unref();
+    }
     this.rescanTimer = setInterval(() => void this.recommendations(), this.opts.rescanIntervalMs);
     this.rescanTimer.unref();
   }
