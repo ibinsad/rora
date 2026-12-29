@@ -1,0 +1,276 @@
+/**
+ * ProfileSelector — synchronous, zero-I/O profile-aware target selection
+ * for v0.7 routing (Commit 4, Milestone B).
+ *
+ * Single source of truth:
+ * - config/routing.yaml      (tracked, Zod-validated in model-inventory.ts)
+ * - config/model-profiles.yaml (optional LOCAL file, may be .gitignored;
+ *   the tracked default contract below is reproducible from a clean checkout)
+ *
+ * Declarative: profile contracts, privacy floors, tier floors, pricing units.
+ * Generated:   nothing — discovery never writes profile data here.
+ * Override:    reviewed operator decisions (routing.yaml bindings) are read
+ *              only; discovery can never overwrite them through this module.
+ *
+ * Selector invariants (non-derogable):
+ * - Synchronous, no I/O, deterministic; ordering happens ONLY after the
+ *   policy intersection is built. No preference can re-include a discard.
+ * - Request privacy is a floor: local_only requests only ever match targets
+ *   that can honor local_only end-to-end (never weakened by profile prefs).
+ * - zdr is an explicit proven non-retention capability of the route; it is
+ *   NOT a synonym for loopback. If both zdr and local_only are required, a
+ *   target must satisfy both independently.
+ * - Required metadata unknown on a candidate → candidate is excluded.
+ */
+
+export type ProfileId =
+  | "rora:auto"
+  | "rora:autofrontier"
+  | "rora:autofrontiergpu"
+  | "rora:autofrontierfree"
+  | "rora:code"
+  | "rora:verify";
+
+export const PROFILE_IDS: readonly ProfileId[] = [
+  "rora:auto",
+  "rora:autofrontier",
+  "rora:autofrontiergpu",
+  "rora:autofrontierfree",
+  "rora:code",
+  "rora:verify",
+];
+
+export type Billing = "local" | "free" | "included" | "payg";
+export type PrivacyMode = "none" | "redact" | "local_only";
+
+export interface SelectableTarget {
+  /** Canonical target id (model id). */
+  id: string;
+  /** 0 = principal/T0, 1 = local GPU/T1, 2 = free/T2, 3 = low-cost/T3. */
+  tier: 0 | 1 | 2 | 3;
+  /** Canonical lowercase model family (e.g. "qwen"). */
+  family: string;
+  billing: Billing;
+  /** Per-request cost cap the target guarantees; 0 = zero-cost only. */
+  maxCostUsd: number;
+  /** Capabilities proven for this target: "tools", "json_schema", "zdr", ... */
+  capabilities: ReadonlySet<string> | readonly string[];
+  /** Strongest privacy the target can honor. */
+  privacy: PrivacyMode;
+  /** Availability right now (health/readiness probe result). */
+  ready: boolean;
+  /** If set and > nowMs, the target is in a 429 cooldown window. */
+  cooldown429UntilMs?: number;
+  /** Proven context window in tokens; 0/unknown means "unproven". */
+  contextWindowTokens: number;
+}
+
+export interface SelectionQuery {
+  profile: ProfileId;
+  /** Requested privacy floor. rora:autofrontiergpu forces local_only. */
+  privacy: PrivacyMode;
+  /** Minimum tier quality (0 = best). Targets with tier < floor are excluded. */
+  tierFloor?: 0 | 1 | 2 | 3;
+  /** X-Rora-Exclude-Family (validated, canonical). Required for rora:verify. */
+  excludeFamily?: string | null;
+  /** Capabilities the route must prove (e.g. ["tools","json_schema"] for code). */
+  requiredCapabilities?: readonly string[];
+  /** Context tokens computed ONCE at ingress (O(N), all components included). */
+  contextTokens?: number;
+  /** payg is allowed for rora:auto only when explicitly admitted. */
+  paygExplicitlyAllowed?: boolean;
+  /** When a LoRA adapter is bound, only these target ids are eligible. */
+  loraEligibleTargetIds?: readonly string[];
+  /** Wall-clock ms used for cooldown math (injected, never Date.now() inside). */
+  nowMs: number;
+}
+
+export type SelectionOutcome =
+  | { kind: "selected"; target: SelectableTarget; profile: ProfileId; considered: number }
+  | { kind: "invalid_exclude_family"; detail: string }
+  | { kind: "exclude_family_required"; profile: ProfileId }
+  | { kind: "cooldown_429"; retryAfterSec: number; blockedCount: number; profile: ProfileId }
+  | {
+      kind: "no_route";
+      code: string;
+      message: string;
+      profile: ProfileId;
+      cause?: string;
+    };
+
+const EXCLUDE_FAMILY_RE = /^[a-z0-9._-]{1,64}$/;
+
+/**
+ * Validate and canonicalize X-Rora-Exclude-Family.
+ * Rules (Commit 4): single value, trimmed, lowercased, ^[a-z0-9._-]{1,64}$.
+ * Invalid or duplicated-looking input → the caller maps this to HTTP 400.
+ */
+export function canonicalExcludeFamily(raw: string | null | undefined): { ok: true; value: string } | { ok: false; detail: string } {
+  if (raw === null || raw === undefined) return { ok: false, detail: "missing" };
+  const value = raw.trim().toLowerCase();
+  if (value.length === 0) return { ok: false, detail: "empty" };
+  if (!EXCLUDE_FAMILY_RE.test(value)) return { ok: false, detail: `invalid characters or length: ${value.length}` };
+  return { ok: true, value };
+}
+
+/** Normalize legacy `rora-*` aliases and new `rora:*` profile ids. */
+export function normalizeProfileRequest(raw: string | undefined | null): { profile?: ProfileId; legacyTierAlias?: string } {
+  if (!raw) return {};
+  const value = raw.trim();
+  const lower = value.toLowerCase();
+  if (lower.startsWith("rora:")) {
+    const candidate = lower as ProfileId;
+    if (PROFILE_IDS.includes(candidate)) return { profile: candidate };
+    return {};
+  }
+  // Legacy aliases keep their exact v0.6 behavior: returned as-is so the
+  // existing tier-router aliasMap stays the single owner of tier mapping.
+  if (lower.startsWith("rora-")) return { legacyTierAlias: lower };
+  return {};
+}
+
+function hasCapability(target: SelectableTarget, cap: string): boolean {
+  if (target.capabilities instanceof Set) return target.capabilities.has(cap);
+  return target.capabilities.includes(cap);
+}
+
+/** Privacy floor: can `target` honor a request with privacy `floor`? */
+function honorsPrivacy(floor: PrivacyMode, target: SelectableTarget): boolean {
+  if (floor === "local_only") return target.privacy === "local_only";
+  if (floor === "redact") return target.privacy === "redact" || target.privacy === "local_only";
+  return true;
+}
+
+function effectivePrivacy(query: SelectionQuery): PrivacyMode {
+  // rora:autofrontiergpu implies local_only; an explicit local_only request
+  // cannot be weakened by any profile, and vice-versa the profile cannot
+  // weaken a stricter request floor.
+  if (query.profile === "rora:autofrontiergpu") return "local_only";
+  return query.privacy;
+}
+
+function passesProfileContract(query: SelectionQuery, target: SelectableTarget, privacy: PrivacyMode): boolean {
+  switch (query.profile) {
+    case "rora:auto": {
+      // Prefer local > free > included; payg only when explicitly allowed.
+      if (target.billing === "payg" && !query.paygExplicitlyAllowed) return false;
+      // Cost must be provable when a non-zero cap applies.
+      if (target.maxCostUsd > 0 && target.billing === "payg") {
+        if (!hasCapability(target, "proven_pricing")) return false;
+      }
+      return true;
+    }
+    case "rora:autofrontier":
+      // Only T0. No downgrade.
+      return target.tier === 0;
+    case "rora:autofrontiergpu":
+      // Only T1 GPU, implicit local_only, no cloud.
+      return target.tier === 1 && target.billing === "local" && privacy === "local_only";
+    case "rora:autofrontierfree":
+      // Only T2 with billing free and a zero cost cap. Neither included nor payg.
+      return target.tier === 2 && target.billing === "free" && target.maxCostUsd === 0;
+    case "rora:code":
+      // Target must support BOTH tools and json_schema; we never add tools to
+      // the request, so unsupported targets are simply excluded.
+      return hasCapability(target, "tools") && hasCapability(target, "json_schema");
+    case "rora:verify":
+      // Independent verification: exclude the writer's family. The caller
+      // must supply the family via X-Rora-Exclude-Family; we never invent it.
+      return true; // family exclusion is applied with the validated header below
+  }
+}
+
+const BILLING_ORDER: Record<Billing, number> = { local: 0, free: 1, included: 2, payg: 3 };
+
+/**
+ * Deterministic ordering. Called ONLY after the policy intersection is built:
+ * billing preference, then tier quality, then lexicographic id tie-break.
+ */
+export function orderCandidates(targets: readonly SelectableTarget[]): SelectableTarget[] {
+  return [...targets].sort((a, b) => {
+    const bA = BILLING_ORDER[a.billing];
+    const bB = BILLING_ORDER[b.billing];
+    if (bA !== bB) return bA - bB;
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+/**
+ * Select the winning target for a query. Zero I/O, synchronous.
+ *
+ * Error semantics (Commit 4):
+ * - 429 + Retry-After ONLY when the policy-eligible set is non-empty and it is
+ *   blocked ENTIRELY by 429 cooldowns.
+ * - Mixed cases (429 + other unavailability) or empty eligible set → 503
+ *   no_route with an actionable message; egress-specific errors are preserved
+ *   by the caller; we never leak internal addresses or secrets here.
+ */
+export function selectTarget(query: SelectionQuery, candidates: readonly SelectableTarget[]): SelectionOutcome {
+  const privacy = effectivePrivacy(query);
+
+  if (query.profile === "rora:verify") {
+    if (!query.excludeFamily) return { kind: "exclude_family_required", profile: query.profile };
+  }
+
+  const eligible: SelectableTarget[] = [];
+  for (const target of candidates) {
+    if (!passesProfileContract(query, target, privacy)) continue;
+    if (!honorsPrivacy(privacy, target)) continue;
+    if (query.tierFloor !== undefined && target.tier < query.tierFloor) continue;
+    if (query.profile === "rora:verify" && query.excludeFamily && target.family === query.excludeFamily) continue;
+    if (query.requiredCapabilities) {
+      let ok = true;
+      for (const cap of query.requiredCapabilities) {
+        if (!hasCapability(target, cap)) { ok = false; break; }
+      }
+      if (!ok) continue;
+    }
+    // Context fit: unknown (0) window is unproven metadata → excluded when a
+    // concrete context demand exists.
+    if (query.contextTokens !== undefined) {
+      if (target.contextWindowTokens <= 0 || target.contextWindowTokens < query.contextTokens) continue;
+    }
+    // LoRA binding: only targets the adapter declares eligible.
+    if (query.loraEligibleTargetIds && !query.loraEligibleTargetIds.includes(target.id)) continue;
+    eligible.push(target);
+  }
+
+  if (eligible.length === 0) {
+    return {
+      kind: "no_route",
+      code: "no_compatible_target",
+      message: `No target satisfies profile ${query.profile} with the requested policy intersection.`,
+      profile: query.profile,
+      cause: "eligible_set_empty",
+    };
+  }
+
+  const inCooldown = eligible.filter((t) => t.cooldown429UntilMs !== undefined && t.cooldown429UntilMs > query.nowMs);
+  const available = eligible.filter((t) => t.ready && !(t.cooldown429UntilMs !== undefined && t.cooldown429UntilMs > query.nowMs));
+
+  if (available.length > 0) {
+    const ordered = orderCandidates(available);
+    return { kind: "selected", target: ordered[0], profile: query.profile, considered: eligible.length };
+  }
+
+  // Entire eligible set blocked by 429 cooldowns → 429 + Retry-After.
+  if (inCooldown.length === eligible.length) {
+    const minRemainingMs = Math.min(...inCooldown.map((t) => (t.cooldown429UntilMs as number) - query.nowMs));
+    return {
+      kind: "cooldown_429",
+      retryAfterSec: Math.max(1, Math.ceil(minRemainingMs / 1000)),
+      blockedCount: inCooldown.length,
+      profile: query.profile,
+    };
+  }
+
+  // Mixed: some targets unavailable for reasons other than 429 → 503.
+  return {
+    kind: "no_route",
+    code: "no_available_target",
+    message: `All targets compatible with profile ${query.profile} are unavailable (mix of cooldowns and unavailability).`,
+    profile: query.profile,
+    cause: "mixed_unavailability",
+  };
+}

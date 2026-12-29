@@ -19,6 +19,7 @@ import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
 import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
+import { PROFILE_IDS } from "./core/3-router/profile-selector";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
 import { RateLimitCooldown } from "./core/0-gateway/rate-limit-cooldown";
@@ -341,7 +342,7 @@ export function createApp(deps: AppDeps = {}) {
 
   app.get("/v1/models", async (c) => {
     const data: Array<{ id: string; object: "model"; created: number; owned_by: string }> = [];
-    const models = ["rora-auto", "rora-fast", "rora-slow"];
+    const models = PROFILE_IDS;
     for (const id of models) {
       data.push({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" });
     }

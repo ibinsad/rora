@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { defaultModelProfilesConfig, modelProfilesConfigSchema, type ModelProfilesConfig } from "./models";
 import { z } from "zod";
 import { listModels } from "./lmstudio";
 import { GpuGuard, type GpuSnapshot } from "./gpu-guard";
@@ -132,6 +133,7 @@ export class ModelInventory {
   private timer: ReturnType<typeof setInterval> | null = null;
   private rescanTimer: ReturnType<typeof setInterval> | null = null;
   private readonly gpu: GpuGuard;
+  private profiles: ModelProfilesConfig | null = null;
 
   constructor(options: InventoryOptions = {}) {
     const env = options.env ?? process.env;
@@ -148,10 +150,30 @@ export class ModelInventory {
       gpuRunner: options.gpuRunner,
     };
     this.gpu = new GpuGuard({}, this.opts.gpuRunner);
+    this.loadProfiles();
   }
 
   getGpuSnapshot(): GpuSnapshot {
     return this.gpu.getSnapshot();
+  }
+
+  private loadProfiles(): void {
+    const profilesPath = join(resolve(this.opts.dataDir ?? process.cwd()), "config", "model-profiles.yaml");
+    if (!existsSync(profilesPath)) {
+      this.profiles = defaultModelProfilesConfig();
+      return;
+    }
+    try {
+      const raw = readFileSync(profilesPath, "utf8");
+      const parsed = parseYaml(raw);
+      this.profiles = modelProfilesConfigSchema.parse(parsed);
+    } catch {
+      this.profiles = defaultModelProfilesConfig();
+    }
+  }
+
+  public getProfiles(): ModelProfilesConfig {
+    return this.profiles!;
   }
 
   async poll(): Promise<void> {

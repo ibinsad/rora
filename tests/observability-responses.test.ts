@@ -45,7 +45,7 @@ test("GET /v1/models returns openai list", async () => {
   expect(res.status).toBe(200);
   const body = (await res.json()) as { object: string; data: unknown[] };
   expect(body.object).toBe("list");
-  expect(body.data.length).toBe(3);
+  expect(body.data.length).toBe(6);
 });
 
 test("POST /v1/responses returns response object and output_text", async () => {

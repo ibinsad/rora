@@ -187,10 +187,12 @@ describe("v0.3 cloud routing and dynamic models", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { id: string }[] };
       const ids = body.data.map((m) => m.id);
-      expect(ids).toContain("rora-auto");
-      expect(ids).toContain("rora-fast");
-      expect(ids).toContain("rora-slow");
-      expect(ids).toContain("rora-cloud");
+      expect(ids).toContain("rora:auto");
+      expect(ids).toContain("rora:autofrontier");
+      expect(ids).toContain("rora:autofrontiergpu");
+      expect(ids).toContain("rora:autofrontierfree");
+      expect(ids).toContain("rora:code");
+      expect(ids).toContain("rora:verify");
       expect(ids).toContain("qwen2.5-coder:14b");
       expect(new Set(ids).size).toBe(ids.length);
     });
@@ -205,7 +207,7 @@ describe("v0.3 cloud routing and dynamic models", () => {
       const res = await app.request("/v1/models");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { id: string }[] };
-      expect(body.data.map((m) => m.id)).toEqual(["rora-auto", "rora-fast", "rora-slow"]);
+      expect(body.data.map((m) => m.id)).toEqual(["rora:auto", "rora:autofrontier", "rora:autofrontiergpu", "rora:autofrontierfree", "rora:code", "rora:verify"]);
     });
     await localMock.stop();
   });
