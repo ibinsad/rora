@@ -92,6 +92,8 @@ export interface SelectionQuery {
   excludeFamily?: string | null;
   /** Capabilities the route must prove (e.g. ["tools","json_schema"] for code). */
   requiredCapabilities?: readonly string[];
+  /** Requested reasoning effort (from reasoning_effort / reasoning.effort). null/absent = not requested. */
+  effort?: string | null;
   /** Context tokens computed ONCE at ingress (O(N), all components included). */
   contextTokens?: number;
   /** payg is allowed for rora:auto only when explicitly admitted. */
@@ -247,6 +249,10 @@ export function selectTarget(query: SelectionQuery, candidates: readonly Selecta
       }
       if (!ok) continue;
     }
+    // Commit 5: effort gating (onUnsupportedTarget: "exclude"). The extended
+    // efforts (xhigh|max) require a target that declares the "reasoning"
+    // capability; targets without it are excluded before dispatch.
+    if ((query.effort === "xhigh" || query.effort === "max") && !hasCapability(target, "reasoning")) continue;
     // Context fit: unknown (0) window is unproven metadata → excluded when a
     // concrete context demand exists.
     if (query.contextTokens !== undefined) {

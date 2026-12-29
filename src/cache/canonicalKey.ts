@@ -15,6 +15,12 @@ export interface ExactCacheScope {
   effectiveProvider: string;
   effectiveModel: string;
   effectiveEffort?: string | null;
+  /** Profile whose resolved model contributed to this key. */
+  effectiveProfile?: string;
+  /** Excluded family string (e.g. "qwen") if the user requested X-Rora-Exclude-Family. */
+  excludedFamily?: string | null;
+  /** Canonical JSON of resolved sampling params (temperature, top_p). Null when none set. */
+  sampling?: Record<string, unknown> | null;
   privacyMode: string;
 }
 

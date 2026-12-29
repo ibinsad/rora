@@ -55,7 +55,7 @@ export interface TierRouteResult {
 }
 
 export interface TierResolveOpts {
-  explicitEffort?: "low" | "medium" | "high" | "none" | undefined;
+  explicitEffort?: "low" | "medium" | "high" | "none" | "xhigh" | "max" | undefined;
   forceTier?: TierName | undefined;
   allowDowngrade?: boolean;
   privacy: "open" | "redact" | "local_only";
@@ -103,7 +103,7 @@ export function resolveTierSynchronous(
   } else if (workingModel === "rora-auto") {
     // rora-auto: reasoning_effort "high"/"xhigh" OPPURE L1 path "slow" → T0 principal
     // altrimenti (fast/medium) → worker chain T1→T2→T3
-    const isHighEffort = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh";
+    const isHighEffort = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh" || plan.reasoning_effort === "max";
     const l1Slow = plan.path === "slow";
     if (isHighEffort || l1Slow) {
       tier = "T0";
@@ -196,7 +196,7 @@ export function resolveTierSynchronous(
     // Auto-downgrade T0 -> T1 solo se il client NON ha richiesto effort
     // high/xhigh e non è path slow: la richiesta di qualità è un pin su T0.
     // T1 richiede comunque GPU effettiva IDLE e !t1Saturated.
-    const pinnedPrincipal = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh" || plan.path === "slow";
+    const pinnedPrincipal = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh" || plan.reasoning_effort === "max" || plan.path === "slow";
     if (gpuState === "IDLE" && !gpuStale && !t1Saturated && !pinnedPrincipal) {
       effectiveEffort = tierEffortDefaults["T1"];
       routeReason = "T0 auto downgrade → T1 local_gpu (GPU IDLE, no explicit high effort)";
@@ -239,19 +239,21 @@ export function resolveTierSynchronous(
 
 /** Normalizza l'effort di reasoning in base al tier e alle opzioni.
  * Su principal: se il client non invia reasoning_effort → default ("medium").
- * Valori "low"/"medium"/"high"/"none" preservati; "xhigh" → default (non
- * supportato dai provider come valore finale).
- * Su altri tier: rimuove reasoning_effort (0 errori 400 su provider non-reasoning).
+ * Commit 5: scala completa "none" | "low" | "medium" | "high" | "xhigh" | "max"
+ * preservata su T0 (xhigh/max restano pass-through: l'onUnsupportedTarget
+ * "exclude" del selettore profili filtra i target non-reasoning PRIMA del
+ * dispatch). I provider non-reasoning non ricevono mai il campo (altri tier
+ * → null, 0 errori 400 su provider non-reasoning).
  */
 function normalizeEffort(
   clientEffort: string | null | undefined,
   tier: TierName,
-  explicitEffort?: "low" | "medium" | "high" | "none",
+  explicitEffort?: "low" | "medium" | "high" | "none" | "xhigh" | "max",
 ): string | null {
   const effort = explicitEffort ?? clientEffort ?? undefined;
   if (tier === "T0") {
     if (!effort) return tierEffortDefaults[tier];
-    if (effort === "low" || effort === "medium" || effort === "high" || effort === "none") return effort;
+    if (effort === "low" || effort === "medium" || effort === "high" || effort === "none" || effort === "xhigh" || effort === "max") return effort;
     return tierEffortDefaults[tier];
   }
   return null;

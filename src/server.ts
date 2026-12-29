@@ -1,4 +1,4 @@
-import { normalizeProviderPayload } from "./core/3-router/param-normalizer";
+import { normalizeProviderPayload, resolveReasoningEffort, resolveSampling, gateEffort, gateSampling, checkMaxTokens, type EffortGateResult, type EffortContract } from "./core/3-router/param-normalizer";
 import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -14,6 +14,8 @@ import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
 import { resolveTierSynchronous, type TierName, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
+import { type ProfileContract } from "./core/3-router/models";
+import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
 import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
@@ -282,6 +284,9 @@ export interface AppDeps {
   /** v0.6.2: planner override for tests — defaults to the real classifyL0.
    * @internal — never wired from env, headers, or HTTP bodies. */
   classify?: typeof classifyL0;
+  /** Commit 5: injectable canonical semantic cache for zero-access tests.
+   * Same interface subset the relay uses (get/set). @internal */
+  cache?: { get(key: string): { value: unknown; similarity?: number }; set(key: string, value: unknown): void };
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -312,7 +317,7 @@ export function createApp(deps: AppDeps = {}) {
   const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
   const registry = deps.toolRegistry ?? new ToolRegistry();
   const idem = new IdempotencyCache();
-  const cache = new SemanticCache(256, 600_000, 0.92, false);
+  const cache = deps.cache ?? new SemanticCache(256, 600_000, 0.92, false);
   const sessionPins = new SessionPinStore();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
   const classify = deps.classify ?? classifyL0;
@@ -600,11 +605,23 @@ export function createApp(deps: AppDeps = {}) {
     const e4OpId = c.req.header("X-Rora-Op-Id");
     let e4OpRegistered = false;
     const handle = async ():Promise<Response> => {
+    const rawBody = await c.req.json();
     let body: z.infer<typeof ChatRequestSchema>;
     try {
-      body = ChatRequestSchema.parse(await c.req.json());
+      body = ChatRequestSchema.parse(rawBody);
     } catch {
       return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
+    }
+
+    const effortResolution = resolveReasoningEffort(rawBody as Record<string, unknown>);
+    if (!effortResolution.ok) {
+      return c.json({ error: { message: effortResolution.message, type: "invalid_request_error", code: effortResolution.code } }, 400);
+    }
+    const requestedEffort: string | null = effortResolution.effort ?? null;
+
+    const maxTokensCheck = checkMaxTokens(rawBody as Record<string, unknown>);
+    if (!maxTokensCheck.ok) {
+      return c.json({ error: { message: maxTokensCheck.message, type: "invalid_request_error", code: "max_tokens_conflict" } }, 400);
     }
 
     const auth = authBudget.validate(body.app_id, c.req.header("authorization"), c.req.header("x-rora-key"));
@@ -673,7 +690,7 @@ export function createApp(deps: AppDeps = {}) {
       { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
       gpuGuardState,
       {
-        explicitEffort: body.reasoning_effort as "low" | "medium" | "high" | "none" | undefined,
+        explicitEffort: requestedEffort as "low" | "medium" | "high" | "none" | "xhigh" | "max" | undefined,
         forceTier: undefined,
         allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true",
         privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy),
@@ -755,6 +772,9 @@ export function createApp(deps: AppDeps = {}) {
     let resolvedModel = tierResolve.selectedModel ?? resolveUpstreamModel(body.model, plan.path);
 
     // ---- Profile routing (rora:*): synchronous policy-intersection selector ----
+    // Hoisted so effort/sampling gating sees the contract before dispatch.
+    let profileContract: ProfileContract | null = null;
+    let gatedEffort: EffortGateResult = { effort: effortResolution.effort, adjusted: "none" };
     let selectedProfile: { id: ProfileId; target: SelectableTarget } | null = null;
     const normalizedProfileModel = normalizeProfileRequest(body.model);
     if (normalizedProfileModel.profile) {
@@ -769,7 +789,11 @@ export function createApp(deps: AppDeps = {}) {
         }
         excludeFamily = canonical.value;
       }
-      const profileContract = inventory.getProfiles().profiles.find((p) => p.id === profileId);
+      profileContract = inventory.getProfiles().profiles.find((p) => p.id === profileId) ?? null;
+      // Pre-dispatch effort gate: supported_efforts / min / max / allow_client_override /
+      // on_unsupported_target, applied before target selection so the clamped
+      // effort drives exclusion too.
+      gatedEffort = gateEffort(effortResolution.effort, profileContract);
       const profileQuery: SelectionQuery = {
         profile: profileId,
         privacy: plan.privacy === "local_only" ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
@@ -778,6 +802,7 @@ export function createApp(deps: AppDeps = {}) {
         maxCostUsd: e4MaxCostMicrousd !== undefined && Number.isFinite(Number(e4MaxCostMicrousd)) ? Number(e4MaxCostMicrousd) / 1e6 : undefined,
         tierFloor: profileContract?.tier_floor,
         requiredCapabilities: profileContract?.require_capabilities,
+        effort: gatedEffort.effort,
         nowMs: Date.now(),
       };
       const profileCandidates = buildSelectableTargets({
@@ -803,7 +828,9 @@ export function createApp(deps: AppDeps = {}) {
       tierResolve = { ...tierResolve, tier: (["T0", "T1", "T2", "T3"] as const)[profileOutcome.target.tier] as TierName, selectedModel: profileOutcome.target.id };
       if (explain) c.header("X-Rora-Route-Reason", headerSafe(`profile ${profileId} -> ${profileOutcome.target.id}`));
     }
-    const effectiveEffort = tierResolve.effectiveEffort ?? body.reasoning_effort ?? null;
+    const effectiveEffort = gatedEffort.adjusted === "ignored_client"
+      ? (tierResolve.effectiveEffort != null && tierResolve.effectiveEffort !== effortResolution.effort ? tierResolve.effectiveEffort : null)
+      : (gatedEffort.effort ?? tierResolve.effectiveEffort ?? null);
     const routeReason = tierResolve.routeReason;
     if (cloudRes.kind !== "none") {
       if (plan.privacy === "redact" || body.local_only) {
@@ -841,8 +868,13 @@ export function createApp(deps: AppDeps = {}) {
     // Exact cache lookup only; privacy bypass precedes cache access.
     const hasTools = (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice !== undefined || body.messages.some((m) => m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
     const tuningPick = paramTuner.selectVariant(tunerRequestSeq++);
-    const effectiveTemp = body.temperature ?? tuningPick.variant.params.temperature;
-    const effectiveTopP = body.top_p ?? tuningPick.variant.params.top_p;
+    // Sampling precedence (Commit 5): request > profile > tuner variant, with
+    // pre-dispatch gating (locked params, ignores_sampling_when_reasoning).
+    const samplingResolved = resolveSampling(rawBody as Record<string, unknown>, profileContract?.sampling);
+    const samplingGated = gateSampling(samplingResolved, profileContract, effectiveEffort !== null);
+    const samplingStripped = Boolean(profileContract?.ignores_sampling_when_reasoning) && effectiveEffort !== null && samplingResolved.source !== null;
+    const effectiveTemp = samplingStripped ? undefined : samplingGated.temperature ?? tuningPick.variant.params.temperature;
+    const effectiveTopP = samplingStripped ? undefined : samplingGated.top_p ?? tuningPick.variant.params.top_p;
     const effectiveMaxTokens = body.max_tokens === undefined && body.max_completion_tokens === undefined ? tuningPick.variant.params.max_tokens : body.max_tokens;
     const useSemantic =
       Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
@@ -1010,6 +1042,9 @@ export function createApp(deps: AppDeps = {}) {
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
+      // Non-stream reasoning separation (Commit 5): same target/model contract
+      // as the SSE translated mode; never touches tool_calls or json_schema.
+      final = needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort }) ? separateNonStreamReasoning(final) : final;
       const ids = completionIds(final);
       registry.publish(ids, resolvedModel, body.messages);
       receipts.finish?.("resolved");
@@ -1104,7 +1139,15 @@ export function createApp(deps: AppDeps = {}) {
           timer.unref?.();
           const signal = AbortSignal.any([abort.signal, upstream.signal]);
           const up = await engine.chatStream(upstreamReq, signal);
-          const reader = (up.body as unknown as ReadableStream<Uint8Array>).getReader();
+          let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+          // SSE dual-mode (Commit 5): the mode is chosen by the target/model
+          // contract, never by a client-supplied custom header. Translated mode
+          // (chunk-safe, 64 KiB pre-TTFT bound) when the winning model is a
+          // reasoning-tag family with an active effort; raw byte-exact
+          // passthrough otherwise.
+          if (needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort })) {
+            reader = createNormalizingReader(reader, { maxBufferBytes: deps.maxPreTtftBytes ?? 65536 }) as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+          }
           pending = reader;
           // Legacy pass-through commits headers immediately and buffers zero bytes.
           // Guarded dispatch must validate a bounded prefix before it can fail over.
@@ -1253,8 +1296,17 @@ export function createApp(deps: AppDeps = {}) {
       if (ids.length || attempt !== first || privateRequest) {
         if (!privateRequest) cacheStatus = "BYPASS";
       } else {
-        if (cacheKey) cache.set(cacheKey, final);
-        if (idemKey) idem.set(idemKey, final);
+        // Post-failover save rule: when the winning attempt differs from the
+        // initial resolution, cache under the winner's key only.
+        const winnerDiffers = resolvedModel !== first.model || providerLabel !== first.provider;
+        const saveKey = eligible && cacheKey && winnerDiffers
+          ? canonicalCacheKey(
+              { effectiveProvider: providerLabel, effectiveModel: resolvedModel, effectiveEffort: effectiveEffort ?? undefined, privacyMode: plan.privacy },
+              { ...generation, messages: body.messages, app_id: body.app_id, user: body.user, sessionId },
+            )
+          : cacheKey;
+        if (saveKey) cache.set(saveKey, final);
+        if (saveKey && id) idem.set(saveKey + ":" + id, final);
       }
       if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
       if (explain) {

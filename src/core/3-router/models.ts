@@ -21,6 +21,35 @@ export const profileContractSchema = z.object({
   billing: z.enum(["local", "free", "included", "payg"]).optional(),
   max_cost_usd: z.number().nonnegative().optional(),
   require_capabilities: z.array(z.string().min(1)).max(16).optional(),
+  /** Effort levels the target can serve locally. Allowed: none | low | medium | high | xhigh | max. */
+  supported_efforts: z.array(z.enum(["none", "low", "medium", "high", "xhigh", "max"])).max(6).optional(),
+  /** Lower effort bound the profile will clamp up to. */
+  min_effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
+  /** Upper effort bound the profile will clamp down to. */
+  max_effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
+  /** When false, a client-specified effort is ignored (profile default wins). Default true. */
+  allow_client_override: z.boolean().optional(),
+  /** What to do when the requested effort is not served: "exclude" filters the
+   * target out before dispatch; "clamp_if_allowed" clamps the effort down to
+   * the nearest supported level when the client override is allowed. */
+  on_unsupported_target: z.enum(["exclude", "clamp_if_allowed"]).optional(),
+  /** When true, temperature/top_p are stripped whenever a reasoning effort is active. */
+  ignores_sampling_when_reasoning: z.boolean().optional(),
+  /** Sampling params the client cannot override (profile value always wins). */
+  locked_sampling_params: z.array(z.enum(["temperature", "top_p"])).max(2).optional(),
+  /** Sampling defaults applied when the request carries none (request wins > profile > startup_only). */
+  sampling: z.object({
+    temperature: z.number().optional(),
+    top_p: z.number().optional(),
+  }).optional(),
+  /** Local runtime defaults: applied only at engine startup (apply === "startup_only"),
+   * never injected into HTTP payloads. */
+  local_runtime_defaults: z.object({
+    apply: z.literal("startup_only"),
+    context_window: z.number().int().positive().optional(),
+    temperature: z.number().optional(),
+    top_p: z.number().optional(),
+  }).optional(),
   pricing: z.object({
     /** USD per million input tokens. */
     input_per_mtok: z.number().nonnegative(),
@@ -40,6 +69,7 @@ export const modelProfilesConfigSchema = z.object({
   profiles: z.array(profileContractSchema),
 });
 export type ModelProfilesConfig = z.infer<typeof modelProfilesConfigSchema>;
+export type ProfileContract = ModelProfilesConfig["profiles"][number];
 
 /** Tracked default profile contract (clean-checkout bootstrap). */
 export function defaultModelProfilesConfig(): ModelProfilesConfig {
