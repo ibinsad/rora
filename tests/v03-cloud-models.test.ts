@@ -187,6 +187,12 @@ describe("v0.3 cloud routing and dynamic models", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { id: string }[] };
       const ids = body.data.map((m) => m.id);
+      // Legacy v0.6 aliases stay published (backward compatibility contract).
+      expect(ids).toContain("rora-auto");
+      expect(ids).toContain("rora-fast");
+      expect(ids).toContain("rora-slow");
+      expect(ids).toContain("rora-cloud");
+      // Commit 4: rora:* profiles are published alongside the legacy aliases.
       expect(ids).toContain("rora:auto");
       expect(ids).toContain("rora:autofrontier");
       expect(ids).toContain("rora:autofrontiergpu");
@@ -207,7 +213,7 @@ describe("v0.3 cloud routing and dynamic models", () => {
       const res = await app.request("/v1/models");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { id: string }[] };
-      expect(body.data.map((m) => m.id)).toEqual(["rora:auto", "rora:autofrontier", "rora:autofrontiergpu", "rora:autofrontierfree", "rora:code", "rora:verify"]);
+      expect(body.data.map((m) => m.id)).toEqual(["rora-auto", "rora-fast", "rora-slow", "rora:auto", "rora:autofrontier", "rora:autofrontiergpu", "rora:autofrontierfree", "rora:code", "rora:verify"]);
     });
     await localMock.stop();
   });

@@ -40,6 +40,22 @@ export const PROFILE_IDS: readonly ProfileId[] = [
   "rora:verify",
 ];
 
+/**
+ * Legacy v0.6 aliases stay first-class published ids on /v1/models:
+ * backward compatibility is never broken by profile publication.
+ */
+export const LEGACY_ALIAS_IDS: readonly string[] = ["rora-auto", "rora-fast", "rora-slow"];
+
+/**
+ * Canonical model family for a model id: strip any org prefix (`org/model`),
+ * then take the leading alphabetic token (`qwen2.5-coder` -> `qwen`).
+ */
+export function familyOf(modelId: string): string {
+  const base = modelId.split("/").pop() ?? modelId;
+  const match = base.toLowerCase().match(/^[a-z]+/);
+  return match ? match[0] : base.toLowerCase().split(/[.\-:]/)[0];
+}
+
 export type Billing = "local" | "free" | "included" | "payg";
 export type PrivacyMode = "none" | "redact" | "local_only";
 
@@ -70,7 +86,8 @@ export interface SelectionQuery {
   /** Requested privacy floor. rora:autofrontiergpu forces local_only. */
   privacy: PrivacyMode;
   /** Minimum tier quality (0 = best). Targets with tier < floor are excluded. */
-  tierFloor?: 0 | 1 | 2 | 3;
+  /** Minimum acceptable tier index (0=principal .. 3=payg). Schema validates 0..3. */
+  tierFloor?: number;
   /** X-Rora-Exclude-Family (validated, canonical). Required for rora:verify. */
   excludeFamily?: string | null;
   /** Capabilities the route must prove (e.g. ["tools","json_schema"] for code). */
@@ -79,6 +96,8 @@ export interface SelectionQuery {
   contextTokens?: number;
   /** payg is allowed for rora:auto only when explicitly admitted. */
   paygExplicitlyAllowed?: boolean;
+  /** Optional per-request cost ceiling in USD (X-Rora-Max-Cost-Microusd / 1e6). */
+  maxCostUsd?: number;
   /** When a LoRA adapter is bound, only these target ids are eligible. */
   loraEligibleTargetIds?: readonly string[];
   /** Wall-clock ms used for cooldown math (injected, never Date.now() inside). */
@@ -130,8 +149,10 @@ export function normalizeProfileRequest(raw: string | undefined | null): { profi
 }
 
 function hasCapability(target: SelectableTarget, cap: string): boolean {
-  if (target.capabilities instanceof Set) return target.capabilities.has(cap);
-  return target.capabilities.includes(cap);
+  const caps = target.capabilities;
+  if (caps instanceof Set) return caps.has(cap);
+  if (Array.isArray(caps)) return caps.includes(cap);
+  return (caps as ReadonlySet<string>).has(cap);
 }
 
 /** Privacy floor: can `target` honor a request with privacy `floor`? */
@@ -233,6 +254,13 @@ export function selectTarget(query: SelectionQuery, candidates: readonly Selecta
     }
     // LoRA binding: only targets the adapter declares eligible.
     if (query.loraEligibleTargetIds && !query.loraEligibleTargetIds.includes(target.id)) continue;
+    // Per-request cost ceiling (X-Rora-Max-Cost-Microusd): a target whose
+    // guaranteed cap exceeds the ceiling is excluded; unprovable payg targets
+    // are excluded whenever a ceiling is set (no fake compliance).
+    if (query.maxCostUsd !== undefined) {
+      if (target.maxCostUsd > query.maxCostUsd) continue;
+      if (target.billing === "payg" && !hasCapability(target, "proven_pricing")) continue;
+    }
     eligible.push(target);
   }
 

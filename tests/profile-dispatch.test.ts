@@ -1,0 +1,248 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createApp } from "../src/server";
+import { ollamaEngine } from "../src/adapters/routers/ollama";
+
+const CHAT = "/v1/chat/completions";
+
+// Shell environment may carry SEMANTIC_ROUTER_URL / cloud fallbacks; profile
+// dispatch tests must run on the injected mock engine only.
+const savedEnv: Record<string, string | undefined> = {};
+for (const key of ["SEMANTIC_ROUTER_URL", "RORA_CLOUD_FALLBACK", "CLOUD_FALLBACKS", "OLLAMA_MODEL"]) {
+  savedEnv[key] = process.env[key];
+  delete process.env[key];
+}
+process.env.OLLAMA_MODEL = "qwen2.5-coder-3b";
+
+const received: unknown[] = [];
+const upstream = Bun.serve({
+  port: 0,
+  async fetch(req) {
+    const body = (await req.json()) as { stream?: boolean; model?: string };
+    received.push(body);
+    if (body.stream) {
+      return new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return Response.json({
+      id: "chatcmpl-mock",
+      object: "chat.completion",
+      created: 1,
+      model: body.model ?? "mock",
+      choices: [{ index: 0, message: { role: "assistant", content: "pong" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+  },
+});
+
+const gpu = (state: "IDLE" | "BUSY" | "UNKNOWN") => ({
+  getSnapshot: () => ({ state, effectiveState: state, isStale: false }),
+});
+
+function app(state: "IDLE" | "BUSY" | "UNKNOWN" = "IDLE") {
+  process.env.OLLAMA_URL = `http://127.0.0.1:${upstream.port}`; return createApp({ ollama: ollamaEngine, gpuGuard: gpu(state) });
+}
+
+afterAll(() => {
+  upstream.stop();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+describe("GET /v1/models — backward-compatible publication", () => {
+  test("legacy aliases and rora:* profiles are published side by side", async () => {
+    const res = await app().request("/v1/models");
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { data: { id: string }[] };
+    const ids = json.data.map((m) => m.id);
+    expect(ids).toContain("rora-auto");
+    expect(ids).toContain("rora-fast");
+    expect(ids).toContain("rora-slow");
+    expect(ids).toContain("rora:auto");
+    expect(ids).toContain("rora:autofrontiergpu");
+    expect(ids).toContain("rora:verify");
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("POST /v1/chat/completions — profile dispatch", () => {
+  test("rora:autofrontiergpu dispatches locally with diagnostic headers, no fake cost", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "rora:autofrontiergpu", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Rora-Selected-Profile")).toBe("rora:autofrontiergpu");
+    expect(res.headers.get("X-Rora-Selected-Target")).toBe("qwen2.5-coder-3b");
+    expect(res.headers.get("X-Rora-Selected-Family")).toBe("qwen");
+    // No pricing data for local targets: the cost header must be ABSENT,
+    // never a placeholder zero.
+    expect(res.headers.get("X-Rora-Estimated-Cost-Usd")).toBeNull();
+    const json = (await res.json()) as { choices: { message: { content: string } }[] };
+    expect(json.choices[0].message.content).toBe("pong");
+  });
+
+  test("rora:autofrontiergpu with BUSY GPU is refused 503 no_compatible_target", async () => {
+    const res = await app("BUSY").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "rora:autofrontiergpu", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(503);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("no_available_target");
+  });
+
+  test("rora:code dispatches to the local target (tools + json_schema credited locally)", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "rora:code", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Rora-Selected-Profile")).toBe("rora:code");
+  });
+
+  test("rora:verify without X-Rora-Exclude-Family is refused 400 (never invented)", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "rora:verify", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("invalid_exclude_family");
+  });
+
+  test("rora:verify excluding the only available family is 503; other family dispatches", async () => {
+    const excluded = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Exclude-Family": "qwen" },
+      body: JSON.stringify({ model: "rora:verify", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(excluded.status).toBe(503);
+
+    const ok = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Exclude-Family": "llama" },
+      body: JSON.stringify({ model: "rora:verify", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("X-Rora-Selected-Family")).toBe("qwen");
+  });
+
+  test("invalid X-Rora-Exclude-Family value is refused 400", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Exclude-Family": "not a family!" },
+      body: JSON.stringify({ model: "rora:autofrontier", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("invalid_exclude_family");
+  });
+
+  test("profile request carries stream diagnostics too", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "rora:autofrontiergpu", messages: [{ role: "user", content: "hello" }], stream: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("X-Rora-Selected-Profile")).toBe("rora:autofrontiergpu");
+    expect(res.headers.get("X-Rora-Selected-Target")).toBe("qwen2.5-coder-3b");
+    // Cost header is never emitted on streams.
+    expect(res.headers.get("X-Rora-Estimated-Cost-Usd")).toBeNull();
+  });
+});
+
+describe("E4 — Gateway <-> Runner contract", () => {
+  test("GET /v1/contract exposes read-only contract version + active generation", async () => {
+    const res = await app().request("/v1/contract");
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { version: number; generation: string };
+    expect(json.version).toBe(1);
+    expect(typeof json.generation).toBe("string");
+    // Stable between calls (same content on disk).
+    const again = (await (await app().request("/v1/contract")).json()) as { generation: string };
+    expect(again.generation).toBe(json.generation);
+  });
+
+  test("X-Rora-Contract-Version mismatch is refused 400", async () => {
+    const res = await app().request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Contract-Version": "2" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("contract_version_mismatch");
+  });
+
+  test("X-Rora-Expected-Generation: stale is 409, current proceeds", async () => {
+    const stale = await app().request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Expected-Generation": "stale-generation" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(stale.status).toBe(409);
+    const json = (await stale.json()) as { error: { code: string; active_generation: string } };
+    expect(json.error.code).toBe("generation_conflict");
+    expect(json.error.active_generation).not.toBe("stale-generation");
+
+    const contract = (await (await app().request("/v1/contract")).json()) as { generation: string };
+    const ok = await app().request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Expected-Generation": contract.generation },
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  test("X-Rora-Op-Id lifecycle: receipt, conflict on different fingerprint, /v1/ops/:opId", async () => {
+    // One app instance: the RAM-only registry lives inside createApp scope.
+    const a = app();
+    const opHeaders = { "content-type": "application/json", "X-Rora-Op-Id": "op.e2e-1" };
+    const first = await a.request(CHAT, {
+      method: "POST",
+      headers: opHeaders,
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(first.status).toBe(200);
+
+    const receipt = await a.request("/v1/ops/op.e2e-1");
+    expect(receipt.status).toBe(200);
+    const receiptJson = (await receipt.json()) as { opId: string; status: string; httpStatus: number };
+    expect(receiptJson.opId).toBe("op.e2e-1");
+    expect(receiptJson.status).toBe("done");
+    expect(receiptJson.httpStatus).toBe(200);
+
+    // Same opId with a different fingerprint -> 409.
+    const conflict = await a.request(CHAT, {
+      method: "POST",
+      headers: opHeaders,
+      body: JSON.stringify({ messages: [{ role: "user", content: "DIFFERENT REQUEST" }] }),
+    });
+    expect(conflict.status).toBe(409);
+    const conflictJson = (await conflict.json()) as { error: { code: string } };
+    expect(conflictJson.error.code).toBe("op_id_fingerprint_conflict");
+
+    // Unknown opId returns 404.
+    const unknown = await a.request("/v1/ops/does-not-exist");
+    expect(unknown.status).toBe(404);
+  });
+
+  test("X-Rora-Max-Cost-Microusd: local zero-cost targets satisfy a zero ceiling", async () => {
+    const res = await app("IDLE").request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Rora-Max-Cost-Microusd": "0" },
+      body: JSON.stringify({ model: "rora:autofrontiergpu", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Rora-Selected-Profile")).toBe("rora:autofrontiergpu");
+  });
+});

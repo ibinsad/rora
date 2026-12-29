@@ -2,7 +2,7 @@ import { normalizeProviderPayload } from "./core/3-router/param-normalizer";
 import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -13,13 +13,25 @@ import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } fr
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
-import { resolveTierSynchronous, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
+import { resolveTierSynchronous, type TierName, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
 import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
 import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
-import { PROFILE_IDS } from "./core/3-router/profile-selector";
+import {
+  PROFILE_IDS,
+  LEGACY_ALIAS_IDS,
+  normalizeProfileRequest,
+  canonicalExcludeFamily,
+  selectTarget,
+  familyOf,
+  type ProfileId,
+  type SelectableTarget,
+  type SelectionQuery,
+} from "./core/3-router/profile-selector";
+import { OpRegistry } from "./core/0-gateway/op-registry";
+import { ConfigSnapshotStore } from "./core/3-router/config-snapshot";
 import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy";
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
 import { RateLimitCooldown } from "./core/0-gateway/rate-limit-cooldown";
@@ -153,6 +165,94 @@ export function resolveUpstreamModel(requestedModel: string | undefined, routePa
   if (m === "rora-fast") return (env.OLLAMA_MODEL || "qwen2.5:7b").trim();
   if (m === "rora-slow") return (env.RORA_SLOW_MODEL || env.OLLAMA_MODEL || "qwen2.5:7b").trim();
   return m;
+}
+
+/**
+ * Candidate set for profile routing (Commit 4): targets the server can
+ * actually dispatch to right now. Metadata that cannot be proven (context
+ * window) is declared unknown (0) so the selector can exclude it when a
+ * concrete demand exists. Capabilities are credited ONLY when the surface
+ * really supports them (local OpenAI-compatible engines: tools + json_schema).
+ */
+function buildSelectableTargets(params: {
+  principalModel: string;
+  localModel: string;
+  principalProvider: string;
+  gpuState: GpuState;
+}): SelectableTarget[] {
+  const targets: SelectableTarget[] = [];
+  const principalLocal = ["ollama", "lmstudio", "local", "gpu"].includes(params.principalProvider);
+  // T0 principal.
+  targets.push({
+    id: params.principalModel,
+    tier: 0,
+    family: familyOf(params.principalModel),
+    billing: principalLocal ? "local" : "payg",
+    maxCostUsd: principalLocal ? 0 : Number.POSITIVE_INFINITY,
+    capabilities: principalLocal ? ["tools", "json_schema"] : [],
+    privacy: principalLocal ? "local_only" : "none",
+    ready: principalLocal ? params.gpuState === "IDLE" : true,
+    contextWindowTokens: 0,
+  });
+  // T1 local GPU view (same local model may serve both tiers).
+  targets.push({
+    id: params.localModel && params.localModel !== params.principalModel ? params.localModel : params.principalModel,
+    tier: 1,
+    family: familyOf(params.localModel && params.localModel !== params.principalModel ? params.localModel : params.principalModel),
+    billing: "local",
+    maxCostUsd: 0,
+    capabilities: ["tools", "json_schema"],
+    privacy: "local_only",
+    ready: params.gpuState === "IDLE",
+    contextWindowTokens: 0,
+  });
+  // T2 free cloud / T3 payg cloud (only when configured).
+  for (const fb of getCloudFallbacks()) {
+    const free = fb.model.endsWith(":free");
+    targets.push({
+      id: fb.model,
+      tier: free ? 2 : 3,
+      family: familyOf(fb.model),
+      billing: free ? "free" : "payg",
+      maxCostUsd: free ? 0 : Number.POSITIVE_INFINITY,
+      capabilities: [],
+      privacy: "none",
+      ready: true,
+      contextWindowTokens: 0,
+    });
+  }
+  return targets;
+}
+
+/**
+ * Winning-target diagnostics (post-failover). X-Rora-Estimated-Cost-Usd is
+ * emitted ONLY on non-stream responses with complete data (usage tokens from
+ * the upstream response + profile pricing): no placeholder zeroes, no fake
+ * compliance. Incomplete data -> header omitted.
+ */
+function emitProfileDiagnostics(
+  c: { header: (name: string, value: string) => void },
+  selectedProfile: { id: ProfileId; target: SelectableTarget } | null,
+  finalModelId: string,
+  stream: boolean,
+  finalJson: unknown | null,
+  pricing?: { input_per_mtok: number; cached_input_per_mtok?: number; output_per_mtok: number },
+): void {
+  if (!selectedProfile) return;
+  c.header("X-Rora-Selected-Profile", headerSafe(selectedProfile.id));
+  c.header("X-Rora-Selected-Target", headerSafe(finalModelId));
+  c.header("X-Rora-Selected-Family", headerSafe(familyOf(finalModelId)));
+  if (stream || !pricing || !finalJson) return;
+  const usage = (finalJson as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } } }).usage;
+  const prompt = usage?.prompt_tokens;
+  const completion = usage?.completion_tokens;
+  if (typeof prompt !== "number" || typeof completion !== "number") return;
+  const cachedRaw = usage?.prompt_tokens_details?.cached_tokens;
+  const cachedTokens = typeof cachedRaw === "number" ? Math.max(0, Math.min(cachedRaw, prompt)) : 0;
+  const costUsd = ((prompt - cachedTokens) * pricing.input_per_mtok
+    + cachedTokens * (pricing.cached_input_per_mtok ?? pricing.input_per_mtok)
+    + completion * pricing.output_per_mtok) / 1e6;
+  c.header("X-Rora-Estimated-Cost-Usd", costUsd.toFixed(6));
 }
 
 import { ToolRegistry, ToolEvents, completionIds } from "./tool-registry";
@@ -340,9 +440,39 @@ export function createApp(deps: AppDeps = {}) {
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
   );
 
+  // ---- E4: Gateway <-> Runner contract surface (read-only discovery, RAM-only receipts) ----
+  const opRegistry = new OpRegistry();
+  let contractStore: ConfigSnapshotStore | null = null;
+  let lastGeneration: string | null = null;
+  const activeContract = (): { version: 1; generation: string } => {
+    if (!contractStore) {
+      const cwd = process.cwd();
+      contractStore = new ConfigSnapshotStore({
+        routingPath: join(cwd, "config", "routing.yaml"),
+        profilesPath: join(cwd, "config", "model-profiles.yaml"),
+      });
+    }
+    const r = contractStore.reload();
+    // Last-known-good: a failed reload never changes the active generation.
+    if (r.ok) {
+      lastGeneration = r.snapshot.generation;
+      return { version: 1, generation: lastGeneration };
+    }
+    return { version: 1, generation: lastGeneration ?? "bootstrap" };
+  };
+  app.get("/v1/contract", (c) => {
+    const contract = activeContract();
+    return c.json({ version: contract.version, generation: contract.generation });
+  });
+  app.get("/v1/ops/:opId", (c) => {
+    const receipt = opRegistry.get(c.req.param("opId"));
+    if (!receipt) return c.json({ error: { message: "op not found", type: "invalid_request_error", code: "op_not_found" } }, 404);
+    return c.json(receipt);
+  });
+
   app.get("/v1/models", async (c) => {
     const data: Array<{ id: string; object: "model"; created: number; owned_by: string }> = [];
-    const models = PROFILE_IDS;
+    const models = [...LEGACY_ALIAS_IDS, ...PROFILE_IDS];
     for (const id of models) {
       data.push({ id, object: "model", created: Math.floor(STARTED_AT / 1000), owned_by: "rora" });
     }
@@ -463,6 +593,12 @@ export function createApp(deps: AppDeps = {}) {
     let path:"fast"|"medium"|"slow"|null = null;
     let privacy = "unknown", cacheStatus = "BYPASS";
     let traceError: string | null = null;
+    // ---- E4 per-attempt contract state (opt-in via request headers) ----
+    const e4ContractVersion = c.req.header("X-Rora-Contract-Version");
+    const e4ExpectedGeneration = c.req.header("X-Rora-Expected-Generation");
+    const e4MaxCostMicrousd = c.req.header("X-Rora-Max-Cost-Microusd");
+    const e4OpId = c.req.header("X-Rora-Op-Id");
+    let e4OpRegistered = false;
     const handle = async ():Promise<Response> => {
     let body: z.infer<typeof ChatRequestSchema>;
     try {
@@ -475,6 +611,40 @@ export function createApp(deps: AppDeps = {}) {
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
     const budget = authBudget.budgetCheck(body.app_id);
     if (!budget.ok) return c.json({ error: budget.error }, budget.status);
+
+    // ---- E4 per-attempt contract enforcement (only when headers are present) ----
+    if (e4ContractVersion !== undefined && e4ContractVersion !== "1") {
+      return c.json({ error: { message: `unsupported X-Rora-Contract-Version ${e4ContractVersion}; expected 1`, type: "invalid_request_error", code: "contract_version_mismatch" } }, 400);
+    }
+    if (e4ExpectedGeneration !== undefined) {
+      const contract = activeContract();
+      if (e4ExpectedGeneration !== contract.generation) {
+        return c.json({ error: { message: "X-Rora-Expected-Generation does not match the active configuration generation", type: "invalid_request_error", code: "generation_conflict", active_generation: contract.generation } }, 409);
+      }
+    }
+    if (e4OpId !== undefined) {
+      if (!/^[A-Za-z0-9._-]{1,128}$/.test(e4OpId)) {
+        return c.json({ error: { message: "invalid X-Rora-Op-Id; expected ^[A-Za-z0-9._-]{1,128}$", type: "invalid_request_error", code: "invalid_op_id" } }, 400);
+      }
+      const e4Fingerprint = createHash("sha256").update(JSON.stringify({
+        model: body.model ?? null,
+        messages: body.messages,
+        stream: body.stream ?? false,
+        max_cost_microusd: e4MaxCostMicrousd ?? null,
+      })).digest("hex");
+      const begun = opRegistry.begin(e4OpId, e4Fingerprint);
+      if (!begun.ok) {
+        if (begun.reason === "saturated") {
+          c.header("Retry-After", "1");
+          return c.json({ error: { message: "op registry saturated: 256 operations already in flight", type: "upstream_error", code: "op_registry_saturated" } }, 503);
+        }
+        if (begun.reason === "conflict") {
+          return c.json({ error: { message: "opId already registered with a different request fingerprint", type: "invalid_request_error", code: "op_id_fingerprint_conflict" } }, 409);
+        }
+        return c.json({ error: { message: "opId already in flight with the same fingerprint", type: "invalid_request_error", code: "op_in_progress" } }, 409);
+      }
+      e4OpRegistered = true;
+    }
 
 
 
@@ -498,7 +668,7 @@ export function createApp(deps: AppDeps = {}) {
     const gpuGuardState: GpuState = gpuSnap.effectiveState ?? gpuSnap.state;
     const gpuStale = gpuSnap.isStale === true;
     const t1Saturated = t1Guard.isSaturated();
-    const tierResolve = resolveTierSynchronous(
+    let tierResolve = resolveTierSynchronous(
       body.model,
       { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
       gpuGuardState,
@@ -583,6 +753,56 @@ export function createApp(deps: AppDeps = {}) {
     let privacyFallbackLocal = false;
     let isCloudRequest = false;
     let resolvedModel = tierResolve.selectedModel ?? resolveUpstreamModel(body.model, plan.path);
+
+    // ---- Profile routing (rora:*): synchronous policy-intersection selector ----
+    let selectedProfile: { id: ProfileId; target: SelectableTarget } | null = null;
+    const normalizedProfileModel = normalizeProfileRequest(body.model);
+    if (normalizedProfileModel.profile) {
+      const profileId = normalizedProfileModel.profile;
+      // X-Rora-Exclude-Family: validated at ingress; never invented by the selector.
+      const rawExcludeFamily = c.req.header("X-Rora-Exclude-Family");
+      let excludeFamily: string | null = null;
+      if (rawExcludeFamily !== undefined || profileId === "rora:verify") {
+        const canonical = canonicalExcludeFamily(rawExcludeFamily ?? null);
+        if (!canonical.ok) {
+          return c.json({ error: { message: `invalid X-Rora-Exclude-Family (${canonical.detail}); expected a single canonical family id matching ^[a-z0-9._-]{1,64}$`, type: "invalid_request_error", code: "invalid_exclude_family" } }, 400);
+        }
+        excludeFamily = canonical.value;
+      }
+      const profileContract = inventory.getProfiles().profiles.find((p) => p.id === profileId);
+      const profileQuery: SelectionQuery = {
+        profile: profileId,
+        privacy: plan.privacy === "local_only" ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
+        excludeFamily,
+        paygExplicitlyAllowed: c.req.header("X-Rora-Allow-Payg") === "true",
+        maxCostUsd: e4MaxCostMicrousd !== undefined && Number.isFinite(Number(e4MaxCostMicrousd)) ? Number(e4MaxCostMicrousd) / 1e6 : undefined,
+        tierFloor: profileContract?.tier_floor,
+        requiredCapabilities: profileContract?.require_capabilities,
+        nowMs: Date.now(),
+      };
+      const profileCandidates = buildSelectableTargets({
+        principalModel: resolveUpstreamModel("rora-auto", plan.path),
+        localModel: resolveUpstreamModel("rora-fast", plan.path),
+        principalProvider: (plan.target?.provider ?? "ollama").toLowerCase(),
+        gpuState: gpuGuardState,
+      });
+      const profileOutcome = selectTarget(profileQuery, profileCandidates);
+      if (profileOutcome.kind === "cooldown_429") {
+        c.header("Retry-After", String(profileOutcome.retryAfterSec));
+        return c.json({ error: { message: `profile ${profileId} targets in 429 cooldown`, type: "upstream_error", code: "cooldown_429" } }, 429);
+      }
+      if (profileOutcome.kind !== "selected") {
+        const noRouteMessage = profileOutcome.kind === "no_route" ? profileOutcome.message : "no compatible target";
+        const noRouteCode = profileOutcome.kind === "no_route" ? profileOutcome.code : "no_compatible_target";
+        return c.json({ error: { message: noRouteMessage, type: "upstream_error", code: noRouteCode } }, 503);
+      }
+      selectedProfile = { id: profileId, target: profileOutcome.target };
+      resolvedModel = profileOutcome.target.id;
+      // Coherent tier gating: the profile winner drives the tier label so
+      // guards (e.g. T1 concurrency) apply exactly as for a direct tier alias.
+      tierResolve = { ...tierResolve, tier: (["T0", "T1", "T2", "T3"] as const)[profileOutcome.target.tier] as TierName, selectedModel: profileOutcome.target.id };
+      if (explain) c.header("X-Rora-Route-Reason", headerSafe(`profile ${profileId} -> ${profileOutcome.target.id}`));
+    }
     const effectiveEffort = tierResolve.effectiveEffort ?? body.reasoning_effort ?? null;
     const routeReason = tierResolve.routeReason;
     if (cloudRes.kind !== "none") {
@@ -753,6 +973,11 @@ export function createApp(deps: AppDeps = {}) {
 
           registry.publish(completionIds(fbCompletion), fb.model, body.messages);
           const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
+          if (selectedProfile) {
+            c.header("X-Rora-Selected-Profile", headerSafe(selectedProfile.id));
+            c.header("X-Rora-Selected-Target", headerSafe(fb.model));
+            c.header("X-Rora-Selected-Family", headerSafe(familyOf(fb.model)));
+          }
           return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
         } catch (fbErr) {
           if (isFailoverEligibleError(fbErr)) fbBreaker.recordFailure();
@@ -804,6 +1029,7 @@ export function createApp(deps: AppDeps = {}) {
         c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
       const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
+      emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, selectedProfile ? inventory.getProfiles().profiles.find((p) => p.id === selectedProfile.id)?.pricing : undefined);
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
     } catch (e) {
       const aborted = abort.signal.aborted;
@@ -904,6 +1130,11 @@ export function createApp(deps: AppDeps = {}) {
           streamHeaders["X-Rora-Path"] = plan.path;
           streamHeaders["X-Rora-Model"] = resolvedModel;
           streamHeaders["X-Rora-Provider"] = providerLabel;
+        }
+        if (selectedProfile) {
+          streamHeaders["X-Rora-Selected-Profile"] = headerSafe(selectedProfile.id);
+          streamHeaders["X-Rora-Selected-Target"] = headerSafe(resolvedModel);
+          streamHeaders["X-Rora-Selected-Family"] = headerSafe(familyOf(resolvedModel));
         }
         const rec = recordTrace("", path, privacy, performance.now()-t0, null, steps);
         rec.trace_id = traceId; rec.cache_status = cacheStatus; rec.stream_complete_ms = null;
@@ -1035,6 +1266,7 @@ export function createApp(deps: AppDeps = {}) {
         c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
       const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
+      emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, selectedProfile ? inventory.getProfiles().profiles.find((p) => p.id === selectedProfile.id)?.pricing : undefined);
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
       } catch (e) {
         upstream.abort();
@@ -1078,7 +1310,17 @@ export function createApp(deps: AppDeps = {}) {
       if (!streamOwnsSlot) releaseSlot();
     }
     };
-    const response = await handle();
+    let opOutcomeStatus: "done" | "failed" = "failed";
+    let opHttpStatus: number | undefined;
+    let response: Response;
+    try {
+      response = await handle();
+      opOutcomeStatus = response.ok ? "done" : "failed";
+      opHttpStatus = response.status;
+    } finally {
+      // Guaranteed transition out of in-flight, even on unexpected throws.
+      if (e4OpRegistered) opRegistry.finish(e4OpId!, opOutcomeStatus, opHttpStatus);
+    }
     const last = active;
     stage("telemetry");
     if (!response.ok) last.status = "fail";
