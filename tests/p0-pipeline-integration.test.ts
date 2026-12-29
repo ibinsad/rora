@@ -1,3 +1,4 @@
+import { idleGpu } from "./idle-gpu";
 import { test, expect } from "bun:test";
 import { createApp, resolveUpstreamModel } from "../src/server";
 import { redactSensitiveData } from "../src/core/1-ingress/privacy";
@@ -53,7 +54,7 @@ test("auto routing preserves the slow path for coding requests with long context
   const { srv, seen } = mockUpstream();
   try {
     await withEnv({ OLLAMA_URL: `http://127.0.0.1:${srv.port}`, SEMANTIC_ROUTER_URL: "", OLLAMA_MODEL: "fast-model:7b", RORA_SLOW_MODEL: "slow-coder:32b", DIRECTOR_MODE: "off" }, async () => {
-      const app = createApp({});
+      const app = createApp({ gpuGuard: idleGpu() });
       const context = "Context. ".repeat(480);
       for (const prompt of ["Say hello.", `Summarize this: ${context}`, `/code implement the feature. ${context}`]) {
         const response = await app.request("/v1/chat/completions", {

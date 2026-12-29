@@ -1,3 +1,4 @@
+import { idleGpu } from "./idle-gpu";
 import { describe, expect, test } from "bun:test";
 import { createApp } from "../src/server";
 
@@ -98,12 +99,12 @@ describe("v0.3 cloud routing and dynamic models", () => {
       localBody = await req.json();
       localAuth = req.headers.get("authorization") ?? undefined;
       if ((localBody as { stream?: boolean }).stream) {
-        return new Response("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n", { headers: { "content-type": "text/event-stream" } });
+        return new Response("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
       }
       return Response.json({ choices: [{ message: { role: "assistant", content: "x" } }] });
     });
     await withEnv({ ...BASE_ENV, LOCAL_LLM_API_KEY: "Bearer local-sec", OLLAMA_URL: localMock.url, OPENAI_BASE_URL: cloudMock.url }, async () => {
-      const app = createApp({});
+      const app = createApp({ gpuGuard: idleGpu() });
       const r1 = await app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "password: SuperSecret99!" }] }) });
       expect(r1.status).toBe(200);
       expect(r1.headers.get("x-rora-privacy-fallback")).toBe("local");
@@ -113,6 +114,7 @@ describe("v0.3 cloud routing and dynamic models", () => {
       expect(r2.status).toBe(200);
       expect(r2.headers.get("content-type")).toContain("text/event-stream");
       expect(r2.headers.get("x-rora-privacy-fallback")).toBe("local");
+      expect(await r2.text()).toContain("data: [DONE]");
       const r3 = await app.request("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "hi" }], local_only: true }) });
       expect(r3.status).toBe(200);
       expect(r3.headers.get("x-rora-privacy-fallback")).toBe("local");

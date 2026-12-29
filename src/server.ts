@@ -395,7 +395,8 @@ export function createApp(deps: AppDeps = {}) {
     try {
       const raw = await c.req.json();
       if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
-      body = raw as PlanRequest;
+      const flags = z.object({ local_only: z.boolean().optional(), privacy: z.enum(["local_only", "redact", "passthrough", "zdr"]).optional() }).parse(raw);
+      body = { ...(raw as PlanRequest), local_only: flags.local_only || flags.privacy === "local_only" };
     } catch {
       return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }

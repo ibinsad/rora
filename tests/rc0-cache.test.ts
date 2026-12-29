@@ -1,3 +1,4 @@
+import { idleGpu } from "./idle-gpu";
 import {test,expect} from "bun:test";
 import {createApp} from "../src/server";
 import {ollamaEngine} from "../src/adapters/routers/ollama";
@@ -58,7 +59,7 @@ test("rc0: limits, exact replay, privacy and application isolation", async () =>
   try {
     const url = `http://127.0.0.1:${mock.port}`;
     process.env.OLLAMA_URL = url;
-    const app = createApp({});
+    const app = createApp({ gpuGuard: idleGpu() });
     const ids = new Set<string>();
     const request = async (extra:Record<string,unknown>) => {
       const res = await app.request("/v1/chat/completions",{method:"POST",

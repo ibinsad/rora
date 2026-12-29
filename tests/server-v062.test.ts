@@ -1,3 +1,4 @@
+import { idleGpu } from "./idle-gpu";
 // v0.6.2 targeted tests: startRuntime bootstrap (GPU guard lifecycle, signal
 // listeners, idempotent stop), local_only wire marking (X-Rora-Privacy /
 // X-Rora-Tier / X-Rora-Route-Reason coherence on 200/502/503), shared cache and
@@ -70,10 +71,10 @@ test("v0.6.2 headerSafe: arrows become ->, unknown non-ASCII becomes ?, control 
   expect(headerSafe("nul\u0000byte")).toBe("nul byte");
 });
 
-test("v0.6.2 local_only (real classifier): body.local_only:true keeps plan.privacy=redact yet drives localOnlyRequest end to end", async () => {
+test("local_only (real classifier): preview and dispatch agree", async () => {
   const plan = classifyL0({ prompt: "hi", local_only: true });
-  expect(plan.privacy).toBe("redact");
-  const gpuGuard = new GpuGuard({});
+  expect(plan.privacy).toBe("local_only");
+  const gpuGuard = idleGpu();
   const telemetry = new TelemetryExporter();
   const record = spyOn(telemetry, "record");
   const upstream = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(sseFrame + sseDone, { headers: sseHeaders }));
@@ -132,11 +133,32 @@ test("v0.6.2 bootstrap: a failing GPU probe degrades to UNKNOWN with no unhandle
   expect(snap.reason).toBe("poller_error");
 });
 
-test("v0.6.2 local_only: fresh GPU UNKNOWN (monotonicMs === null) marks T1 local, never T2; Route-Reason only with explain", async () => {
+test("local_only: fresh UNKNOWN blocks all dispatch", async () => {
   const gpuGuard = new GpuGuard({});
   const snap = gpuGuard.getSnapshot();
   expect(snap.state).toBe("UNKNOWN");
   expect(snap.monotonicMs).toBe(null);
+  const telemetry = new TelemetryExporter();
+  const record = spyOn(telemetry, "record");
+  const calls: string[] = [];
+  const upstream = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    calls.push(url);
+    return new Response(sseFrame + sseDone, { headers: sseHeaders });
+  });
+  const app = createApp({ ollama: ollamaEngine, gpuGuard, telemetry });
+  const r1 = await post(app, { local_only: true });
+  expect(r1.status).toBe(503);
+  expect(r1.headers.get("x-rora-privacy")).toBe("local_only");
+  expect(calls).toEqual([]);
+  await r1.text();
+  expect(record).toHaveBeenCalledTimes(0);
+  expect(app.inFlightTotal()).toBe(0);
+  upstream.mockRestore();
+});
+
+test("local_only: IDLE routes T1, Route-Reason only with explain", async () => {
+  const gpuGuard = idleGpu();
   const telemetry = new TelemetryExporter();
   const record = spyOn(telemetry, "record");
   const calls: string[] = [];
@@ -159,8 +181,7 @@ test("v0.6.2 local_only: fresh GPU UNKNOWN (monotonicMs === null) marks T1 local
   expect(r2.headers.get("x-rora-tier")).toBe("T1");
   const reason = r2.headers.get("x-rora-route-reason") ?? "";
   expect(reason).toContain("local_only -> local execution");
-  expect(reason).toContain("GPU state=UNKNOWN");
-  expect(reason).toContain("allow_local");
+  expect(reason).toContain("GPU state=IDLE");
   await r2.text();
   expect(record).toHaveBeenCalledTimes(0);
   expect(app.inFlightTotal()).toBe(0);
@@ -216,7 +237,7 @@ test("v0.6.2 local_only: GPU STALE -> 503 with the same privacy marking and no a
 });
 
 test("v0.6.2 local_only: a cloud model is suppressed to local with zero cloud egress and no shared cache/telemetry writes", async () => {
-  const gpuGuard = new GpuGuard({});
+  const gpuGuard = idleGpu();
   const telemetry = new TelemetryExporter();
   const record = spyOn(telemetry, "record");
   const calls: string[] = [];
@@ -241,7 +262,7 @@ test("v0.6.2 local_only: a cloud model is suppressed to local with zero cloud eg
 });
 
 test("v0.6.2 /v1/messages parity: local_only reaches the internal dispatch and privacy headers propagate", async () => {
-  const gpuGuard = new GpuGuard({});
+  const gpuGuard = idleGpu();
   const calls: string[] = [];
   const upstream = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = String(input);
@@ -299,7 +320,7 @@ test("v0.6.2 regression: plain open requests keep T2 and shared telemetry; no lo
 });
 
 test("v0.6.2 live smoke (loopback, no GPU): local_only against an offline backend answers coherently without hanging", async () => {
-  const gpuGuard = new GpuGuard({});
+  const gpuGuard = idleGpu();
   const app = createApp({ ollama: ollamaEngine, gpuGuard });
   let handle: Server | null = null;
   try {
