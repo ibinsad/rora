@@ -8,15 +8,15 @@ const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 
 describe("LoRA network adapters", () => {
-  test("maps Hugging Face results to adapter candidates", async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify([
-      { id: "org/adapter", downloads: 42 },
-      { id: "invalid", downloads: 1 },
-    ]), { status: 200 });
+  test("zero-HF: findAdaptersForKeyword makes no network call and returns no candidates", async () => {
+    let called = false;
+    globalThis.fetch = async () => {
+      called = true;
+      return new Response("[]", { status: 200 });
+    };
     const candidates = await findAdaptersForKeyword("qwen2.5");
-    expect(candidates).toHaveLength(1);
-    expect(candidates[0].repo_id).toBe("org/adapter");
-    expect(candidates[0].url).toContain("org/adapter/resolve/main/adapter_model.safetensors");
+    expect(candidates).toHaveLength(0);
+    expect(called).toBe(false);
   });
 
   test("downloads a small adapter from a local URL", async () => {
