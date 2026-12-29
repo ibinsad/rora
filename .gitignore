@@ -16,6 +16,12 @@ dist/
 data/
 *.log
 
+# Runner runtime state (SQLite jobs, WAL, OS lock)
+.rora/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
 # LoRA test/runtime cache (downloaded adapters, test fixtures)
 .loras/
 
