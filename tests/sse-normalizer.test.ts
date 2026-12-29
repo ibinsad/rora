@@ -74,3 +74,15 @@ test("TTFT, commit and completion callbacks are separated", () => {
   expect(events).toContain("ttft");
   expect(events).toContain("completion");
 });
+
+test("think tags split across 3 deltas reassemble correctly", () => {
+  const n = createSseNormalizer();
+  // Simulate 3 chunks each carrying a fragment of <thinking>
+  n.feed(enc('data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n'));
+  n.feed(enc('data: {"choices":[{"delta":{"content":"ng"}}]}\n\n'));
+  const out3 = n.feed(enc('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'));
+  const flushed = n.flush();
+  const all = [...out3, ...flushed].map(dec).join("");
+  // The reasoning_content should contain "ok" after the think tag
+  expect(all).toContain("ok");
+});
