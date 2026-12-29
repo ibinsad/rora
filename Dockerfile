@@ -1,9 +1,9 @@
-FROM oven/bun:1
+FROM oven/bun:1.4.0
 
 WORKDIR /app
 
-COPY package.json ./
-RUN bun install --frozen-lockfile || bun install
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY src/ src/
 COPY config/ config/

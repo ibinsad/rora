@@ -11,8 +11,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
       - run: docker compose config --quiet
+        env:
+          COMPOSE_DISABLE_ENV_FILE: "1"
