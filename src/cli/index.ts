@@ -185,14 +185,8 @@ async function main(argv: string[]) {
       console.error("usage: rora smoke-test --target <id|port> [--check-tools] [--check-stream] [--emit-patch] [--format json|text]");
       process.exit(1);
     }
-    const report = await runSmokeTest(target, { checkTools, checkStream, emitPatch });
-    if (format === "json") {
-      console.log(JSON.stringify(report, null, 2));
-    } else {
-      for (const c of report.checks) {
-        console.log(`${c.name}: ${c.status}`);
-      }
-    }
+    const report = await runSmokeTest(target, { checkTools, checkStream, emitPatch, format });
+    process.exit(report.ok ? 0 : 2);
   } else {
     console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
     process.exit(1);

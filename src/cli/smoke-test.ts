@@ -5,7 +5,8 @@
  *   --target <id|port|url>  target id (numeric port) or loopback URL
  *   --check-tools           check tools endpoint (GET <target>/v1/tools)
  *   --check-stream          check stream endpoint (POST <target>/v1/chat/completions, stream:true)
- *   --emit-patch            stderr JSON: { diff, baseConfigSha256ByFile, autoApplicable: false }
+ *   --emit-patch            json: single JSON object on stdout { diff, baseConfigSha256ByFile, autoApplicable: false, ... }
+ *                           text: unified diff on stdout, metadata JSON on stderr
  *   --format json|text
  *
  * Target must be a literal loopback URL (127.0.0.1 / [::1]); port 0 is not allowed.
@@ -37,7 +38,18 @@ export function resolveTargetUrl(target: string): string {
   return target;
 }
 
-export async function runSmokeTest(targetArg: string, opts: { checkTools?: boolean; checkStream?: boolean; emitPatch?: boolean } = {}): Promise<SmokeTestReport> {
+export interface PatchMeta {
+  diff: string;
+  baseConfigSha256ByFile: Record<string, string>;
+  autoApplicable: false;
+}
+
+export type SmokeTestOutput = SmokeTestReport & Partial<PatchMeta>;
+
+export async function runSmokeTest(
+  targetArg: string,
+  opts: { checkTools?: boolean; checkStream?: boolean; emitPatch?: boolean; format?: "json" | "text" } = {}
+): Promise<SmokeTestOutput> {
   const target = resolveTargetUrl(targetArg);
   // security check: only literal loopback allowed (localhost rejected)
   assertLiteralLoopbackUrl(target);
@@ -83,7 +95,7 @@ export async function runSmokeTest(targetArg: string, opts: { checkTools?: boole
     }
   }
 
-  const report: SmokeTestReport = {
+  const report: SmokeTestOutput = {
     target,
     ok: ok,
     checks,
@@ -91,12 +103,28 @@ export async function runSmokeTest(targetArg: string, opts: { checkTools?: boole
   };
 
   if (opts.emitPatch) {
-    const stderrPayload = JSON.stringify({
-      diff: "",
-      baseConfigSha256ByFile: {},
-      autoApplicable: false,
-    });
-    process.stderr.write(stderrPayload + "\n");
+    report.diff = "";
+    report.baseConfigSha256ByFile = {};
+    report.autoApplicable = false;
+  }
+
+  const format = opts.format ?? "text";
+  if (format === "json") {
+    // single JSON object on stdout (diff + metadata merged when --emit-patch)
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else if (opts.emitPatch) {
+    // text mode: diff on stdout, metadata JSON on stderr
+    process.stdout.write(report.diff ?? "");
+    process.stderr.write(
+      JSON.stringify({
+        diff: report.diff ?? "",
+        baseConfigSha256ByFile: report.baseConfigSha256ByFile ?? {},
+        autoApplicable: false,
+      }) + "\n"
+    );
+  } else {
+    const lines = report.checks.map((c) => `${c.name}: ${c.status}`);
+    process.stdout.write(lines.join("\n") + (lines.length ? "\n" : ""));
   }
 
   return report;

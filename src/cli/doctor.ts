@@ -3,7 +3,8 @@
  *
  * Flags:
  *   --format json|text
- *   --emit-patch          stderr JSON: { diff, baseConfigSha256ByFile, autoApplicable: false }
+ *   --emit-patch          json: single JSON object on stdout { diff, baseConfigSha256ByFile, autoApplicable: false, ... }
+ *                         text: unified diff on stdout, metadata JSON on stderr
  *   --probe-loopback      probe loopback ports (default [11434,1234,20128]); skips port 4000 (gateway)
  *   --probe-port <n>     explicit probe port (repeatable)
  *   --exclude-port <n>   skip a probe port
@@ -29,6 +30,37 @@ export interface ProbeResult {
   port: number;
   status: "ok" | "failed" | "skipped" | "timeout";
   detail?: string;
+}
+
+// Minimal deterministic scaffold per required config (never auto-applied).
+const CONFIG_SCAFFOLD: Record<string, string> = {
+  "config/stack-registry.yaml": "stacks: {}\n",
+  "config/apps.yaml": "apps: {}\n",
+  "config/verifiers.yaml": "verifiers: {}\n",
+  "config/upstream.yaml": "upstream: {}\n",
+};
+
+/**
+ * Unified multi-file diff (a/... b/...) proposing scaffolds for missing configs.
+ * LF endings; new-file diffs only, so it applies on LF and CRLF checkouts alike.
+ */
+export function buildMissingConfigDiff(missing: string[]): string {
+  if (missing.length === 0) return "";
+  const parts: string[] = [];
+  for (const rel of missing) {
+    const content = CONFIG_SCAFFOLD[rel] ?? "key: value\n";
+    const lines = content.replace(/\n$/, "").split("\n");
+    parts.push(
+      `diff --git a/${rel} b/${rel}\n` +
+        `new file mode 100644\n` +
+        `--- /dev/null\n` +
+        `+++ b/${rel}\n` +
+        `@@ -0,0 +1,${lines.length} @@\n` +
+        lines.map((l) => `+${l}`).join("\n") +
+        `\n`
+    );
+  }
+  return parts.join("");
 }
 
 async function probeOnePort(port: number): Promise<ProbeResult> {
@@ -103,6 +135,21 @@ export async function runDoctor(cwd: string = process.cwd(), opts: DoctorOptions
     configStatuses.some((c) => c.status !== "ok") ||
     probes.some((p) => p.status !== "ok");
 
+  // --- emit-patch metadata (computed before output so JSON mode can merge it) ---
+  let baseConfigSha256ByFile: Record<string, string> = {};
+  if (opts.emitPatch) {
+    for (const rel of requiredCfg) {
+      if (existsSync(join(cwd, rel))) {
+        const content = readFileSync(join(cwd, rel), "utf8");
+        baseConfigSha256ByFile[rel] = createHash("sha256").update(content).digest("hex");
+      }
+    }
+  }
+
+  // Proposed scaffold patch for missing configs (never auto-applied: autoApplicable false).
+  const missing = configStatuses.filter((c) => c.status === "missing").map((c) => c.path);
+  const diff = opts.emitPatch ? buildMissingConfigDiff(missing) : "";
+
   // --- build report ---
   const report: Record<string, unknown> = {
     cwd,
@@ -110,26 +157,18 @@ export async function runDoctor(cwd: string = process.cwd(), opts: DoctorOptions
     configs: configStatuses,
     probes,
     zero_writes: true,
+    ...(opts.emitPatch ? { diff, baseConfigSha256ByFile, autoApplicable: false as const } : {}),
   };
 
-  if (opts.emitPatch) {
-    const baseConfigSha256ByFile: Record<string, string> = {};
-    for (const rel of requiredCfg) {
-      if (existsSync(join(cwd, rel))) {
-        const content = readFileSync(join(cwd, rel), "utf8");
-        baseConfigSha256ByFile[rel] = createHash("sha256").update(content).digest("hex");
-      }
-    }
-    const stderrPayload = JSON.stringify({
-      diff: "",
-      baseConfigSha256ByFile,
-      autoApplicable: false,
-    });
-    process.stderr.write(stderrPayload + "\n");
-  }
-
   if (format === "json") {
+    // single JSON object on stdout (diff + metadata merged when --emit-patch)
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else if (opts.emitPatch) {
+    // text mode: diff on stdout, metadata JSON on stderr
+    process.stdout.write(diff);
+    process.stderr.write(
+      JSON.stringify({ diff, baseConfigSha256ByFile, autoApplicable: false }) + "\n"
+    );
   } else {
     const lines: string[] = [];
     for (const c of configStatuses) {

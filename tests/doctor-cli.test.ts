@@ -109,17 +109,65 @@ test("doctor: invalid format -> exit 1", async () => {
   expect(code).toBe(1);
 });
 
-test("doctor: --emit-patch emits stderr JSON metadata, empty diff", async () => {
+test("doctor: json + emit-patch = single JSON object on stdout, stderr silent", async () => {
   const cap = captureStreams();
   const code = await runDoctor(dir, { format: "json", emitPatch: true });
   cap.restore();
   expect(code).toBe(0);
-  const errPayload = JSON.parse(cap.stderr.join(""));
-  expect(errPayload.diff).toBe("");
-  expect(errPayload.autoApplicable).toBe(false);
-  const sha = errPayload.baseConfigSha256ByFile;
-  expect(Object.keys(sha)).toEqual(requiredCfg);
-  expect(sha["config/apps.yaml"]).toMatch(/^[0-9a-f]{64}$/);
+  expect(cap.stderr.join("")).toBe("");
+  const parsed = JSON.parse(cap.stdout.join(""));
+  // merged: diagnostic report + patch metadata in ONE object
+  expect(parsed.diff).toBe(""); // all configs present -> no proposed patch
+  expect(parsed.autoApplicable).toBe(false);
+  expect(Object.keys(parsed.baseConfigSha256ByFile)).toEqual(requiredCfg);
+  expect(parsed.baseConfigSha256ByFile["config/apps.yaml"]).toMatch(/^[0-9a-f]{64}$/);
+  expect(parsed.zero_writes).toBe(true);
+});
+
+test("doctor: text + emit-patch = diff on stdout, metadata JSON on stderr", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rora-doctor-patch-"));
+  mkdirSync(join(tmp, "config"), { recursive: true });
+  writeFileSync(join(tmp, "config/stack-registry.yaml"), "stacks: {}\n"); // 3 missing
+  const cap = captureStreams();
+  const code = await runDoctor(tmp, { format: "text", emitPatch: true });
+  cap.restore();
+  expect(code).toBe(2); // findings present
+  const diff = cap.stdout.join("");
+  expect(diff).toContain("diff --git a/config/apps.yaml b/config/apps.yaml");
+  expect(diff).toContain("+++ b/config/verifiers.yaml");
+  expect(diff).toContain("+++ b/config/upstream.yaml");
+  const meta = JSON.parse(cap.stderr.join(""));
+  expect(meta.autoApplicable).toBe(false);
+  expect(meta.diff).toBe(diff);
+  expect(Object.keys(meta.baseConfigSha256ByFile)).toEqual(["config/stack-registry.yaml"]);
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+test("doctor: emitted patch passes git apply --check and applies on LF and CRLF repos", async () => {
+  for (const eol of ["\n", "\r\n"]) {
+    const tmp = mkdtempSync(join(tmpdir(), "rora-doctor-apply-"));
+    mkdirSync(join(tmp, "config"), { recursive: true });
+    writeFileSync(join(tmp, "config", "stack-registry.yaml"), "stacks: {}" + eol);
+    Bun.spawnSync(["git", "init", "-q"], { cwd: tmp });
+    Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd: tmp });
+    const cap = captureStreams();
+    await runDoctor(tmp, { format: "text", emitPatch: true });
+    cap.restore();
+    const diff = cap.stdout.join("");
+    expect(diff.length).toBeGreaterThan(0);
+    const patchPath = join(tmp, "proposed.patch");
+    writeFileSync(patchPath, diff);
+    const check = Bun.spawnSync(["git", "apply", "--check", "proposed.patch"], { cwd: tmp });
+    expect(check.exitCode).toBe(0);
+    const apply = Bun.spawnSync(["git", "apply", "proposed.patch"], { cwd: tmp });
+    expect(apply.exitCode).toBe(0);
+    expect(existsSync(join(tmp, "config/apps.yaml"))).toBe(true);
+    expect(existsSync(join(tmp, "config/verifiers.yaml"))).toBe(true);
+    expect(existsSync(join(tmp, "config/upstream.yaml"))).toBe(true);
+    // LF preserved in created files regardless of repo EOL
+    expect(readFileSync(join(tmp, "config/apps.yaml"), "utf8")).toBe("apps: {}\n");
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("doctor: --probe-loopback skips port 4000 and excluded ports", async () => {
@@ -250,7 +298,7 @@ test("smoke-test: 302 response fails the tools check", async () => {
   }
 });
 
-test("smoke-test: --emit-patch writes stderr JSON only, none to stdout", async () => {
+test("smoke-test: --emit-patch text mode writes diff on stdout, metadata JSON on stderr", async () => {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -261,10 +309,39 @@ test("smoke-test: --emit-patch writes stderr JSON only, none to stdout", async (
     const port = server.port ?? 0;
     const report = await runSmokeTest(String(port), { checkTools: true, emitPatch: true });
     expect(report.ok).toBe(true);
+    expect(cap.stdout.join("")).toBe(""); // empty diff on stdout
     const payload = JSON.parse(cap.stderr.join(""));
     expect(payload.diff).toBe("");
     expect(payload.autoApplicable).toBe(false);
     expect(Object.keys(payload.baseConfigSha256ByFile)).toEqual([]);
+  } finally {
+    server.stop(true);
+    cap.restore();
+  }
+});
+
+test("smoke-test: json + emit-patch = single JSON object on stdout, stderr silent", async () => {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => new Response("[]", { headers: { "content-type": "application/json" } }),
+  });
+  const cap = captureStreams();
+  try {
+    const port = server.port ?? 0;
+    const report = await runSmokeTest(String(port), {
+      checkTools: true,
+      emitPatch: true,
+      format: "json",
+    });
+    expect(report.ok).toBe(true);
+    expect(cap.stderr.join("")).toBe("");
+    const parsed = JSON.parse(cap.stdout.join(""));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.diff).toBe("");
+    expect(parsed.autoApplicable).toBe(false);
+    expect(parsed.baseConfigSha256ByFile).toEqual({});
+    expect(parsed.zero_writes).toBe(true);
   } finally {
     server.stop(true);
     cap.restore();
