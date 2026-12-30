@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import server from "../src/server";
+
+const packageVersion = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
 async function request(path: string, init?: RequestInit): Promise<Response> {
   return server.fetch(new Request(`http://localhost${path}`, init));
@@ -9,7 +12,7 @@ describe("control plane HTTP surface", () => {
   test("health and panel", async () => {
     const health = await request("/health");
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ status: "ok", service: "rora", version: "0.5.0" });
+    expect(await health.json()).toEqual({ status: "ok", service: "rora", version: packageVersion });
     const panel = await request("/");
     expect(panel.status).toBe(200);
     expect(await panel.text()).toContain("RORA Control Plane");
