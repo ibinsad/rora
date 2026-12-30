@@ -1,0 +1,100 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openAiSseToAnthropicSse } from "../src/adapters/anthropic-translate";
+import { openAiSseToResponsesSse } from "../src/adapters/responses-translate";
+import { createDashboardApp } from "../src/dashboard/server";
+import { createSecretFile, removeSecretFile, verifyWindowsAcl } from "../src/utils/secret-file-acl";
+
+const fixture = (name: string) => Bun.file(join(import.meta.dir, "fixtures", `golden-${name}.sse`)).text();
+for (const [name, translate, model, count] of [
+  ["messages-anthropic", openAiSseToAnthropicSse, "claude", 17],
+  ["responses-openai", openAiSseToResponsesSse, "rora-fast", 15],
+] as const) {
+  test(`${name}: exact LF/CRLF deltas, split CR, microchunks and EOF`, async () => {
+    const lf = await fixture("chat-openai");
+    const golden = await fixture(name);
+    const crlf = lf.replaceAll("\n", "\r\n");
+    const last = crlf.slice(0, crlf.indexOf("data: [DONE]")).trimEnd();
+    for (const [input, size] of [[lf, lf.length], [crlf, crlf.length], [crlf, crlf.indexOf("\r") + 1],
+      [crlf, 1], [crlf, 2], [crlf, 3], [last, 1], [last + "\r", 2]] as const) {
+      const bytes = new TextEncoder().encode(input);
+      const stream = new ReadableStream<Uint8Array>({ start(controller) {
+        for (let i = 0; i < bytes.length; i += size) controller.enqueue(bytes.subarray(i, i + size));
+        controller.close();
+      } });
+      const text = await new Response(translate(stream, model)).text();
+      expect(text.split("event: ").length - 1).toBe(count);
+      expect(text.replace(/msg_[0-9]+/g, "msg_FIXTURE").replace(/resp_[0-9a-f-]+/g, "resp_FIXTURE")
+        .replace(/fc_[0-9a-f-]+/g, "fc_FIXTURE")).toBe(golden);
+    }
+  });
+}
+
+test("SSE: reject oversized frames and cancel upstream", async () => {
+  for (const translate of [openAiSseToAnthropicSse, openAiSseToResponsesSse]) {
+    let cancelled = false;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(64 * 1024 + 1).fill(65)); },
+      cancel() { cancelled = true; },
+    });
+    await expect(new Response(translate(source, "probe")).text()).rejects.toThrow("64 KiB");
+    expect(cancelled).toBe(true);
+  }
+});
+
+async function isolated(check: (dir: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), "dfix-"));
+  const keys = ["USERNAME", "USER"];
+  const saved = keys.map(k => process.env[k]);
+  try {
+    for (const k of keys) delete process.env[k];
+    await check(dir);
+  } finally {
+    keys.forEach((k, i) => {
+      const value = saved[i];
+      if (value === undefined) delete process.env[k];
+      else process.env[k] = value;
+    });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("ACL: create, verify and unlink without USERNAME or USER", () => isolated(async dir => {
+  const { path } = createSecretFile(dir, "probe", "synthetic");
+  if (process.platform === "win32") expect(verifyWindowsAcl(path)).toBe(true);
+  removeSecretFile(path);
+  expect(existsSync(path)).toBe(false);
+}));
+
+test("ACL: invalid identity fails before file creation and ACL lookup", () => isolated(async dir => {
+  const path = join(dir, "probe");
+  if (process.platform === "win32") {
+    const options = { env: { USERNAME: "dfix-not-the-current-user" } };
+    expect(() => createSecretFile(dir, "probe", "synthetic", options)).toThrow("identity");
+    expect(existsSync(path)).toBe(false);
+  }
+  for (const bad of ["", "  ", "*", "a?", 'a"', "a\r", "a\n", "a\x00", "a\t"]) {
+    const options = { env: {}, resolveIdentity: () => bad };
+    expect(() => createSecretFile(dir, "probe", "synthetic", options)).toThrow("identity");
+    expect(existsSync(path)).toBe(false);
+    expect(() => verifyWindowsAcl(path, options)).toThrow("identity");
+  }
+}));
+
+test("dashboard: bootstrap login deletes file without USERNAME or USER", () => isolated(async dir => {
+  const app = createDashboardApp({ gatewayUrl: "http://127.0.0.1:1", stateDir: dir });
+  const server = await app.start(0);
+  try {
+    const { path, token } = app.bootstrap!;
+    expect(existsSync(path)).toBe(true);
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/auth/login`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }),
+    });
+    expect(response.status).toBe(200);
+    expect(existsSync(path)).toBe(false);
+  } finally {
+    await server.close();
+  }
+}));

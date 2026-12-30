@@ -1,4 +1,5 @@
 /** Pure OpenAI Responses API <-> chat completions translation. Zero external dependencies. */
+import { sseFrames } from "./sse-frames";
 
 import { randomUUID } from "node:crypto";
 
@@ -88,8 +89,6 @@ export function openAiToResponsesResponse(oai: Record<string, unknown>, requeste
  * response.created -> response.output_text.delta ... -> response.completed. */
 export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let started = false;
   let finished = false;
   let responseId = "resp_" + randomUUID();
@@ -172,10 +171,11 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   };
 
   const reader = openAiStream.getReader();
+  const frames = sseFrames(reader);
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       while (out.length === 0) {
-        const { done, value } = await reader.read();
+        const { done, value: block } = await frames.next();
         if (done) {
           startResponse();
           finishResponse();
@@ -183,66 +183,60 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
           controller.close();
           return;
         }
-        buffer += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          for (const line of block.split("\n")) {
-            if (!line.startsWith("data:")) continue;
-            const payload = line.slice(5).trim();
-            if (payload === "[DONE]") {
-              startResponse();
-              finishResponse();
-              while (out.length > 0) controller.enqueue(out.shift()!);
-              await reader.cancel();
-              controller.close();
-              return;
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") {
+            startResponse();
+            finishResponse();
+            while (out.length > 0) controller.enqueue(out.shift()!);
+            await reader.cancel();
+            controller.close();
+            return;
+          }
+          try {
+            const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
+            startResponse();
+            if (delta.choices && delta.choices[0] && delta.choices[0].usage) {
+              upstreamUsage = {
+                prompt_tokens: typeof delta.choices[0].usage.prompt_tokens === "number" ? delta.choices[0].usage.prompt_tokens : undefined,
+                completion_tokens: typeof delta.choices[0].usage.completion_tokens === "number" ? delta.choices[0].usage.completion_tokens : undefined,
+                total_tokens: typeof delta.choices[0].usage.total_tokens === "number" ? delta.choices[0].usage.total_tokens : undefined,
+              };
             }
-            try {
-              const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
-              startResponse();
-              if (delta.choices && delta.choices[0] && delta.choices[0].usage) {
-                upstreamUsage = {
-                  prompt_tokens: typeof delta.choices[0].usage.prompt_tokens === "number" ? delta.choices[0].usage.prompt_tokens : undefined,
-                  completion_tokens: typeof delta.choices[0].usage.completion_tokens === "number" ? delta.choices[0].usage.completion_tokens : undefined,
-                  total_tokens: typeof delta.choices[0].usage.total_tokens === "number" ? delta.choices[0].usage.total_tokens : undefined,
-                };
-              }
-              const c = delta.choices?.[0]?.delta?.content;
-              if (typeof c === "string" && c.length > 0) {
-                openItem("message");
-                textAcc += c;
-                emit("response.output_text.delta", { type: "response.output_text.delta", response_id: responseId, output_index: outputIndex, delta: c });
-              }
-              const rc = delta.choices?.[0]?.delta?.reasoning_content;
-              if (typeof rc === "string" && rc.length > 0) {
-                openItem("reasoning");
-                reasoningAcc += rc;
-                emit("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", response_id: responseId, output_index: outputIndex, summary_index: 0, delta: rc });
-              }
-              const tcs = delta.choices?.[0]?.delta?.tool_calls;
-              if (Array.isArray(tcs)) {
-                for (const call of tcs) {
-                  const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
-                  if (id !== undefined && !toolIndexById.has(id)) {
-                    openItem("function", id);
-                    toolIndexById.set(id, outputIndex);
-                    if (typeof call.function?.name === "string") toolNameById.set(id, call.function.name);
-                    toolArgsById.set(id, "");
-                  } else if (id === undefined && openKind !== "function") {
-                    openItem("function");
-                  }
-                  const args = call.function?.arguments;
-                  if (typeof args === "string" && args.length > 0 && id !== undefined) {
-                    toolArgsById.set(id, (toolArgsById.get(id) ?? "") + args);
-                    emit("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", response_id: responseId, output_index: toolIndexById.get(id) ?? outputIndex, item_id: toolItemIdById.get(id) ?? "fc_1", delta: args });
-                  }
+            const c = delta.choices?.[0]?.delta?.content;
+            if (typeof c === "string" && c.length > 0) {
+              openItem("message");
+              textAcc += c;
+              emit("response.output_text.delta", { type: "response.output_text.delta", response_id: responseId, output_index: outputIndex, delta: c });
+            }
+            const rc = delta.choices?.[0]?.delta?.reasoning_content;
+            if (typeof rc === "string" && rc.length > 0) {
+              openItem("reasoning");
+              reasoningAcc += rc;
+              emit("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", response_id: responseId, output_index: outputIndex, summary_index: 0, delta: rc });
+            }
+            const tcs = delta.choices?.[0]?.delta?.tool_calls;
+            if (Array.isArray(tcs)) {
+              for (const call of tcs) {
+                const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
+                if (id !== undefined && !toolIndexById.has(id)) {
+                  openItem("function", id);
+                  toolIndexById.set(id, outputIndex);
+                  if (typeof call.function?.name === "string") toolNameById.set(id, call.function.name);
+                  toolArgsById.set(id, "");
+                } else if (id === undefined && openKind !== "function") {
+                  openItem("function");
+                }
+                const args = call.function?.arguments;
+                if (typeof args === "string" && args.length > 0 && id !== undefined) {
+                  toolArgsById.set(id, (toolArgsById.get(id) ?? "") + args);
+                  emit("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", response_id: responseId, output_index: toolIndexById.get(id) ?? outputIndex, item_id: toolItemIdById.get(id) ?? "fc_1", delta: args });
                 }
               }
-            } catch {
-              // skip malformed SSE payload
             }
+          } catch {
+            // skip malformed SSE payload
           }
         }
       }

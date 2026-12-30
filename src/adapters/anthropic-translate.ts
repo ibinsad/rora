@@ -1,4 +1,5 @@
 /** Pure Anthropic <-> OpenAI translation helpers. Zero external dependencies. */
+import { sseFrames } from "./sse-frames";
 
 function safeJsonParse(raw: unknown, fallback: unknown): unknown {
   if (typeof raw !== "string") return fallback;
@@ -141,8 +142,6 @@ export function openAiToAnthropicResponse(oai: Record<string, unknown>, requeste
 
 export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let started = false;
   let finished = false;
   let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number } | undefined;
@@ -188,10 +187,11 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
     emit("message_stop", { type: "message_stop" });
   };
   const reader = openAiStream.getReader();
+  const frames = sseFrames(reader);
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       while (out.length === 0) {
-        const { done, value } = await reader.read();
+        const { done, value: block } = await frames.next();
         if (done) {
           startMessage();
           finishMessage();
@@ -199,61 +199,55 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
           controller.close();
           return;
         }
-        buffer += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          for (const line of block.split("\n")) {
-            if (!line.startsWith("data:")) continue;
-            const payload = line.slice(5).trim();
-            if (payload === "[DONE]") {
-              startMessage();
-              finishMessage();
-              while (out.length > 0) controller.enqueue(out.shift()!);
-              await reader.cancel();
-              controller.close();
-              return;
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") {
+            startMessage();
+            finishMessage();
+            while (out.length > 0) controller.enqueue(out.shift()!);
+            await reader.cancel();
+            controller.close();
+            return;
+          }
+          try {
+            const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; finish_reason?: unknown; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }[] };
+            startMessage();
+            const ch = delta.choices?.[0];
+            if (ch && ch.finish_reason !== undefined) {
+              stopReason = ch.finish_reason === "tool_calls" ? "tool_use" : ch.finish_reason === "length" ? "max_tokens" : "end_turn";
             }
-            try {
-              const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; finish_reason?: unknown; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }[] };
-              startMessage();
-              const ch = delta.choices?.[0];
-              if (ch && ch.finish_reason !== undefined) {
-                stopReason = ch.finish_reason === "tool_calls" ? "tool_use" : ch.finish_reason === "length" ? "max_tokens" : "end_turn";
-              }
-              if (ch && ch.usage) {
-                upstreamUsage = { prompt_tokens: typeof ch.usage.prompt_tokens === "number" ? ch.usage.prompt_tokens : undefined, completion_tokens: typeof ch.usage.completion_tokens === "number" ? ch.usage.completion_tokens : undefined };
-              }
-              const c = ch?.delta?.content;
-              if (typeof c === "string" && c.length > 0) {
-                openBlock("text");
-                emit("content_block_delta", { type: "content_block_delta", index: openIndex, delta: { type: "text_delta", text: c } });
-              }
-              const rc = ch?.delta?.reasoning_content;
-              if (typeof rc === "string" && rc.length > 0) {
-                openBlock("thinking");
-                emit("content_block_delta", { type: "content_block_delta", index: openIndex, delta: { type: "thinking_delta", thinking: rc } });
-              }
-              const tcs = ch?.delta?.tool_calls;
-              if (Array.isArray(tcs)) {
-                for (const call of tcs) {
-                  const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
-                  if (id !== undefined && !toolIndexById.has(id)) {
-                    openBlock("tool", id, typeof call.function?.name === "string" ? call.function.name : undefined);
-                    toolIndexById.set(id, openIndex);
-                  } else if (id === undefined && openKind !== "tool") {
-                    openBlock("tool");
-                  }
-                  const args = call.function?.arguments;
-                  if (typeof args === "string" && args.length > 0) {
-                    emit("content_block_delta", { type: "content_block_delta", index: toolIndexById.get(id ?? "") ?? openIndex, delta: { type: "input_json_delta", partial_json: args } });
-                  }
+            if (ch && ch.usage) {
+              upstreamUsage = { prompt_tokens: typeof ch.usage.prompt_tokens === "number" ? ch.usage.prompt_tokens : undefined, completion_tokens: typeof ch.usage.completion_tokens === "number" ? ch.usage.completion_tokens : undefined };
+            }
+            const c = ch?.delta?.content;
+            if (typeof c === "string" && c.length > 0) {
+              openBlock("text");
+              emit("content_block_delta", { type: "content_block_delta", index: openIndex, delta: { type: "text_delta", text: c } });
+            }
+            const rc = ch?.delta?.reasoning_content;
+            if (typeof rc === "string" && rc.length > 0) {
+              openBlock("thinking");
+              emit("content_block_delta", { type: "content_block_delta", index: openIndex, delta: { type: "thinking_delta", thinking: rc } });
+            }
+            const tcs = ch?.delta?.tool_calls;
+            if (Array.isArray(tcs)) {
+              for (const call of tcs) {
+                const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
+                if (id !== undefined && !toolIndexById.has(id)) {
+                  openBlock("tool", id, typeof call.function?.name === "string" ? call.function.name : undefined);
+                  toolIndexById.set(id, openIndex);
+                } else if (id === undefined && openKind !== "tool") {
+                  openBlock("tool");
+                }
+                const args = call.function?.arguments;
+                if (typeof args === "string" && args.length > 0) {
+                  emit("content_block_delta", { type: "content_block_delta", index: toolIndexById.get(id ?? "") ?? openIndex, delta: { type: "input_json_delta", partial_json: args } });
                 }
               }
-            } catch {
-              /* skip malformed SSE payload */
             }
+          } catch {
+            /* skip malformed SSE payload */
           }
         }
       }

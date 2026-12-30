@@ -8,41 +8,79 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 
 export interface SecretFile {
   path: string;
 }
 
-function currentUser(): string {
-  return (process.env.USERNAME ?? process.env.USER ?? "").toUpperCase();
+interface IdentityOptions {
+  env?: Record<string, string | undefined>;
+  resolveIdentity?: () => string;
 }
 
-/** Write `content` to `{dir}/{name}` with 0600 and verify Windows ACLs. */
-export function createSecretFile(dir: string, name: string, content: string): SecretFile {
+function currentUser({ env = process.env, resolveIdentity = () => userInfo().username }: IdentityOptions = {}): string {
+  let raw: string;
+  try {
+    raw = env.USERNAME ?? env.USER ?? resolveIdentity();
+  } catch {
+    throw new Error("Cannot resolve Windows identity");
+  }
+  if (!raw?.trim() || /[\x00-\x1f\x7f-\x9f*?":/]/.test(raw)) {
+    throw new Error("Invalid Windows identity");
+  }
+  const user = raw.trim().toUpperCase();
+  // An unrelated but syntactically valid grant can lock out this process.
+  if (process.platform === "win32") {
+    let actual: string;
+    try {
+      actual = userInfo().username.trim().toUpperCase();
+    } catch {
+      throw new Error("Cannot verify Windows identity");
+    }
+    if (user !== actual) throw new Error("Windows identity mismatch");
+  }
+  return user;
+}
+
+/** Resolve before creating anything; never remove a pre-existing file on wx failure. */
+export function createSecretFile(dir: string, name: string, content: string, options?: IdentityOptions): SecretFile {
+  const user = process.platform === "win32" || options ? currentUser(options) : undefined;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, name);
   writeFileSync(path, content, { flag: "wx", mode: 0o600 });
-  if (process.platform === "win32") applyWindowsAcl(path);
+  if (process.platform === "win32" && user) {
+    try {
+      // execFileSync throws on non-zero exit. Remove inheritance and grant in one invocation.
+      execFileSync("icacls", [path, "/inheritance:r", "/grant:r", `${user}:F`, "SYSTEM:F"], { stdio: "pipe" });
+      if (!checkAcl(path, user)) throw new Error("icacls verification failed");
+    } catch (error) {
+      removeSecretFile(path);
+      throw error;
+    }
+  }
   return { path };
 }
 
-function applyWindowsAcl(path: string): void {
-  const user = currentUser();
-  const args = [path, "/inheritance:r", "/grant:r", `${user}:F`, "SYSTEM:F"];
-  execFileSync("icacls", args, { stdio: "pipe" });
-  if (!verifyWindowsAcl(path)) {
-    throw new Error(`icacls verification failed for ${path}`);
-  }
+export function verifyWindowsAcl(path: string, options?: IdentityOptions): boolean {
+  return checkAcl(path, currentUser(options));
 }
 
-/** True when every effective permission line names the current user or SYSTEM. */
-export function verifyWindowsAcl(path: string): boolean {
+function checkAcl(path: string, user: string): boolean {
   const out = execFileSync("icacls", [path], { encoding: "utf8" });
-  const user = currentUser();
-  const lines = out.split(/\r?\n/).filter((l) => /\((F|I)\)/.test(l));
-  if (lines.length === 0) return false;
-  return lines.every((l) => l.toUpperCase().includes(user) || l.toUpperCase().includes("SYSTEM"));
+  if (!out.startsWith(path + " ")) return false;
+  const principals = new Set<string>();
+  for (const line of out.slice(path.length).split(/\r?\n/)) {
+    if (!line.trim()) break;
+    const entry = line.trim().toUpperCase();
+    if (!entry.endsWith(":(F)")) return false;
+    const principal = entry.slice(0, -4);
+    if (principal === "NT AUTHORITY\\SYSTEM" || principal === "SYSTEM") principals.add("system");
+    else if (principal === user || (!user.includes("\\") && principal.endsWith(`\\${user}`))) principals.add("user");
+    else return false;
+  }
+  return principals.size === 2;
 }
 
 export function removeSecretFile(path: string): void {

@@ -1,0 +1,3 @@
+tests/fixtures/golden-chat-openai.sse text eol=lf
+tests/fixtures/golden-messages-anthropic.sse text eol=lf
+tests/fixtures/golden-responses-openai.sse text eol=lf
