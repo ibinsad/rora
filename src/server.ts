@@ -53,6 +53,7 @@ import { executeWithCascade, verifyResponse } from "./core/5-verification/verifi
 import { classifyL1 } from "./core/2-planner/l1-classifier";
 import { ollamaEngine } from "./adapters/routers/ollama";
 import { anthropicToOpenAiRequest, openAiToAnthropicResponse, openAiSseToAnthropicSse } from "./adapters/anthropic-translate";
+import { responsesToOpenAiRequest, openAiToResponsesResponse, openAiSseToResponsesSse } from "./adapters/responses-translate";
 import type { ChatEngine, ChatMessage } from "./adapters/routers/openai-compat";
 import { buildModelsUrl, resolveLocalApiKey } from "./adapters/routers/openai-compat";
 import { semanticRouterEngine } from "./adapters/routers/semantic-router";
@@ -110,6 +111,7 @@ const ResponsesRequestSchema = z.object({
   max_output_tokens: z.number().int().positive().optional(),
   app_id: z.string().optional(),
   local_only: z.boolean().optional(),
+  stream: z.boolean().optional(),
 });
 
 const VAULT_RE = /(^|\s)@vault(\s|$)/i;
@@ -368,91 +370,6 @@ export function createApp(deps: AppDeps = {}) {
     if (!b) { b = new CircuitBreaker(3, 5000); breakers.set(name, b); }
     return b;
   };
-
-  async function runPipeline(input: { prompt: string; messages: { role: string; content: string }[]; model?: string; temperature?: number; max_tokens?: number; app_id?: string; local_only?: boolean }): Promise<Response> {
-    const runPipelineT0 = performance.now();
-    const auth = authBudget.validate(input.app_id, undefined, undefined);
-    if (!auth.ok) return new Response(JSON.stringify({ error: auth.error }), { status: auth.status, headers: { "content-type": "application/json" } });
-    const budget = authBudget.budgetCheck(input.app_id);
-    if (!budget.ok) return new Response(JSON.stringify({ error: budget.error }), { status: budget.status, headers: { "content-type": "application/json" } });
-
-    let plan = classify({ prompt: input.prompt, app_id: input.app_id, local_only: input.local_only });
-    const l1 = classifyL1(plan, input.prompt, input.messages.length);
-    if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
-
-    let messages = input.messages;
-    if (plan.privacy === "redact") {
-      messages = messages.map((m) => ({ ...m, content: redactSensitiveData(m.content).redactedText }));
-    }
-
-    const vaultPath = deps.obsidianVaultPath ?? process.env.OBSIDIAN_VAULT_PATH;
-    if (VAULT_RE.test(input.prompt) && vaultPath) {
-      const provider = new ObsidianMemoryProvider(vaultPath);
-      const query = input.prompt.replace(VAULT_RE, " ").trim() || input.prompt;
-      const searchP = provider.search(query).catch(() => [] as { path: string; excerpt: string }[]);
-      let watchdog: ReturnType<typeof setTimeout> | undefined;
-      const delayP = new Promise<null>((resolve) => {
-        watchdog = setTimeout(() => resolve(null), 200);
-        watchdog.unref?.();
-      });
-      const winner = await Promise.race([
-        searchP.then((v) => ({ ok: true as const, v })),
-        delayP.then(() => ({ ok: false as const })),
-      ]).finally(() => clearTimeout(watchdog));
-      if (winner.ok && winner.v.length > 0) {
-        messages = [{ role: "system", content: `Vault context:\n${winner.v.map((h) => h.excerpt).join("\n")}` }, ...messages];
-      }
-    }
-
-    const useSemantic = Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !input.local_only;
-    const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
-
-    if (plan.path === "slow") {
-      const bifrost = deps.bifrost ?? (process.env.BIFROST_URL ? new BifrostAdapter() : undefined);
-      if (bifrost) {
-        const tools = await bifrost.filterTools(input.prompt, 5).catch(() => [] as unknown[]);
-        plan = { ...plan, mcp_tools: { allowed_tools: (tools as { name: string }[]).map((t) => t.name), filter_mode: "allowlist" } };
-      }
-    }
-
-    let breaker = breakers.get(engine.name);
-    if (!breaker) {
-      breaker = new CircuitBreaker(3, 5000);
-      breakers.set(engine.name, breaker);
-    }
-    if (!breaker.allow()) {
-      return new Response(JSON.stringify({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }), { status: 503, headers: { "content-type": "application/json" } });
-    }
-
-    const abort = createRequestAbortSignal(undefined, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { model: input.model, messages, temperature: input.temperature, max_tokens: input.max_tokens };
-    try {
-      const completion = await engine.chat(upstreamReq, abort.signal);
-      abort.dispose();
-      breaker.recordSuccess();
-      let final = completion;
-      const verifyMode = plan.verifier.mode;
-      const fallback = deps.fallbackEngine;
-      if (verifyMode === "deterministic" && fallback) {
-        const cascade = await executeWithCascade(
-          async () => completion.choices?.[0]?.message?.content ?? "",
-          async () => (await fallback.chat(upstreamReq, abort.signal)).choices?.[0]?.message?.content ?? "",
-          (content) => verifyResponse(content, verifyMode),
-        );
-        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
-      }
-      paramTuner.recordOutcome("champion", { verifierPassed: true, latencyMs: Math.round(performance.now() - runPipelineT0) });
-      return new Response(JSON.stringify(final), { status: 200, headers: { "content-type": "application/json" } });
-    } catch (e) {
-      abort.dispose();
-      breaker.recordFailure();
-      const msg = String(e);
-      const upstreamMatch = msg.match(/upstream (\d{3})/);
-      const status = msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
-      const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
-      return new Response(JSON.stringify({ error: { message: msg, type: "upstream_error", code } }), { status, headers: { "content-type": "application/json" } });
-    }
-  }
 
   const envFallback = {
     temperature: Number(process.env.RORA_LLM_TEMPERATURE ?? 0.5),
@@ -1706,9 +1623,6 @@ export function createApp(deps: AppDeps = {}) {
   });
 
   app.post("/v1/responses", async (c) => {
-    if (e4Headers.some(h => c.req.header(h) !== undefined)) {
-      return c.json({ error: { code: "contract_not_supported", message: "Use /v1/chat/completions for E4" } }, 400);
-    }
     const t0 = performance.now();
     let body: z.infer<typeof ResponsesRequestSchema>;
     try {
@@ -1716,26 +1630,47 @@ export function createApp(deps: AppDeps = {}) {
     } catch {
       return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
     }
-    const messages = typeof body.input === "string"
-      ? [{ role: "user", content: body.input }]
-      : body.input;
-    const prompt = messages.find((m) => m.role === "user")?.content ?? "";
-    const pipeline = await runPipeline({ prompt, messages, model: body.model, temperature: body.temperature, max_tokens: body.max_output_tokens, app_id: body.app_id, local_only: body.local_only });
-    const status = pipeline.status;
-    recordSpan("post_v1_responses", { "http.status_code": status }, performance.now() - t0);
-    if (pipeline.status >= 400) return pipeline;
-    const completion = (await pipeline.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const text = completion.choices?.[0]?.message?.content ?? "";
-    return c.json({
-      id: `resp_${randomUUID()}`,
-      object: "response",
-      created_at: Math.floor(Date.now() / 1000),
-      status: "completed",
-      model: body.model ?? "rora-auto",
-      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
-      output_text: text,
-      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-    });
+    const oaiBody = responsesToOpenAiRequest(body);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const auth = c.req.header("authorization");
+    const apiKey = c.req.header("x-api-key");
+    if (auth) headers.authorization = auth;
+    else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
+      const v = c.req.header(h);
+      if (v !== undefined) headers[h] = v;
+    }
+    const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
+    const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
+
+    const roraHeaders: Record<string, string> = {};
+    for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after",
+      "x-rora-selected-profile", "x-rora-selected-target", "x-rora-selected-family", "x-rora-estimated-cost-usd",
+      "x-rora-sticky-hit", "x-rora-hedged", "x-rora-cascade-escalated"]) {
+      const v = up.headers.get(h);
+      if (v) roraHeaders[h] = v;
+    }
+
+    if (up.status >= 400) {
+      const retryAfter = up.headers.get("Retry-After");
+      if (retryAfter) c.header("Retry-After", retryAfter);
+      try {
+        const err = (await up.json()) as { error?: { message?: string; code?: string } };
+        if (err?.error?.code) return c.json({ error: err.error }, up.status as ContentfulStatusCode, roraHeaders);
+      } catch { /* keep default */ }
+      return c.json({ error: { message: "upstream_error", type: "upstream_error", code: "upstream_error" } }, up.status as ContentfulStatusCode, roraHeaders);
+    }
+
+    const requestedModel = body.model ?? "rora-auto";
+
+    if (body.stream === true && up.body) {
+      recordSpan("post_v1_responses", { "http.status_code": up.status }, performance.now() - t0);
+      return new Response(openAiSseToResponsesSse(up.body as unknown as ReadableStream<Uint8Array>, requestedModel), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
+    }
+
+    const json = (await up.json()) as Record<string, unknown>;
+    recordSpan("post_v1_responses", { "http.status_code": up.status }, performance.now() - t0);
+    return c.json(openAiToResponsesResponse(json, requestedModel), 200, roraHeaders);
   });
 
   // --- Anthropic-compatible messages API (delegates to /v1/chat/completions) ---

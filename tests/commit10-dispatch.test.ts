@@ -206,11 +206,34 @@ test("legacy family exclusion and operation fingerprint include routing policy",
   expect(await conflict.json()).toMatchObject({ error: { code: "op_id_fingerprint_conflict" } });
 });
 
-for (const path of ["/v1/responses", "/v1/execute"]) test(`${path} never silently ignores E4`, async () => {
-  const response = await createApp().request(path, {
+test("/v1/execute never silently ignores E4", async () => {
+  const response = await createApp().request("/v1/execute", {
     method: "POST", headers: { "content-type": "application/json", "X-Rora-Max-Cost-Microusd": "0" },
-    body: JSON.stringify({ prompt: "hello", input: "hello", model: "rora-fast" }),
+    body: JSON.stringify({ prompt: "hello" }),
   });
   expect(response.status).toBe(400);
   expect(await response.json()).toMatchObject({ error: { code: "contract_not_supported" } });
+});
+
+test("/v1/responses accepts E4 headers and dispatches through /v1/chat/completions", async () => {
+  const app = createApp({
+    ollama: {
+      ...ollamaEngine,
+      async chat(req) {
+        return { id: "chatcmpl-mock", object: "chat.completion", created: 1, model: req.model,
+          choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }] };
+      },
+      async chatStream() { throw new Error("unexpected stream"); },
+    },
+  });
+  const response = await app.request("/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json", "X-Rora-Max-Cost-Microusd": "0" },
+    body: JSON.stringify({ input: "hello", model: "rora-fast" }),
+  });
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body.object).toBe("response");
+  expect(body.output_text).toBe("hello");
+  expect(body.output).toBeDefined();
+  expect(body.usage).toBeUndefined(); // no fabricated zeros when upstream has no usage
 });
