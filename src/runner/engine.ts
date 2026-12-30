@@ -20,6 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import type { PersistentJobContract } from "./contract";
+import { writeAuditBundle } from "./audit-bundle";
 import { extractJson, parsePlanning, parseReviewing, type FileOp, type Planning } from "./schemas";
 import type { JobStore } from "./store";
 import type {
@@ -42,6 +43,17 @@ export interface EngineOptions {
   heartbeatMs?: number;
   stallLimit?: number;
   signal?: AbortSignal;
+  /**
+   * Commit 12: exemption for read-only jobs — steps carrying zero file ops are
+   * legitimately identical (pure analysis/audit); they must not trip the
+   * fingerprint-based stall detector. Steps with ops keep the full stall check.
+   */
+  stallExemptForEmptyFileOps?: boolean;
+  /**
+   * Commit 12: sanitizer applied to every audit-bundle file before persisting
+   * (secrets redaction). Defaults to identity when not provided.
+   */
+  auditBundleSanitize?: (text: string) => string;
 }
 
 type SpendOutcome =
@@ -65,6 +77,8 @@ export class JobEngine {
   private readonly leaseMs: number;
   private readonly heartbeatMs: number;
   private readonly stallLimit: number;
+  private readonly stallExemptForEmptyFileOps: boolean;
+  private readonly auditBundleSanitize: (text: string) => string;
   private readonly signal?: AbortSignal;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private token = 0;
@@ -81,6 +95,8 @@ export class JobEngine {
     this.leaseMs = opts.leaseMs ?? 30_000;
     this.heartbeatMs = opts.heartbeatMs ?? Math.max(1, Math.floor(this.leaseMs / 3));
     this.stallLimit = opts.stallLimit ?? 3;
+    this.stallExemptForEmptyFileOps = opts.stallExemptForEmptyFileOps ?? false;
+    this.auditBundleSanitize = opts.auditBundleSanitize ?? ((text: string) => text);
     this.signal = opts.signal;
   }
 
@@ -111,8 +127,39 @@ export class JobEngine {
   private terminal(kind: EngineOutcome["terminal"], reason: string, extra: Partial<EngineOutcome> = {}): EngineOutcome {
     const spent = this.store.getAccounting(this.contract.jobId)?.spentMicrousd ?? 0;
     // Best-effort state recording; refused when the job is already terminal.
-    this.store.transition(this.contract.jobId, this.token, kind);
-    return { terminal: kind, reason, steps: this.steps, spentMicrousd: spent, ...extra };
+    const applied = this.store.transition(this.contract.jobId, this.token, kind);
+    const outcome: EngineOutcome = { terminal: kind, reason, steps: this.steps, spentMicrousd: spent, ...extra };
+    if (applied) this.publishAuditBundle(outcome);
+    return outcome;
+  }
+
+  /**
+   * Commit 12: publish the audit bundle on EVERY terminal transition —
+   * `rora run`, `rora job resume`, or direct engine invocation all end here.
+   * Best-effort: a bundle failure never changes the terminal outcome.
+   */
+  private publishAuditBundle(outcome: EngineOutcome): void {
+    try {
+      writeAuditBundle({
+        workspacePath: this.contract.workspacePath,
+        jobId: this.contract.jobId,
+        terminalOutcome: outcome,
+        // The engine never stages an auto-applicable patch: the guard journal
+        // remains the only source of truth for applied ops.
+        diffPatch: "",
+        verifyLog: `engine terminal: ${outcome.terminal}`,
+        reviewMetadata: { jobId: this.contract.jobId, terminal: outcome.terminal, steps: outcome.steps },
+        sanitize: this.auditBundleSanitize,
+        // Honesty defaults: local-only runs contact no external hosts, egress
+        // coverage is not demonstrated end-to-end here, and isolation is only
+        // claimed when the verifier actually probed the OS sandbox.
+        externalHostsContacted: null,
+        egressBoundary: "unknown",
+        verifierIsolated: this.verifier.isolated === true,
+      });
+    } catch {
+      // never fail a terminal state because of bundle publication
+    }
   }
 
   private steps = 0;
@@ -224,8 +271,14 @@ export class JobEngine {
       this.steps += 1;
       const fp = fingerprint(step.id, step.ops);
       if (fp === lastFp) {
-        stalls += 1;
-        if (stalls >= this.stallLimit) return this.terminal("BLOCKED", "stalled: no progress on a stable fingerprint");
+        if (this.stallExemptForEmptyFileOps && step.ops.length === 0) {
+          // Commit 12: zero-file-ops steps are legitimately stable; don't stall.
+          lastFp = fp;
+        } else {
+          stalls += 1;
+          if (stalls >= this.stallLimit) return this.terminal("BLOCKED", "stalled: no progress on a stable fingerprint");
+          lastFp = fp;
+        }
       } else {
         stalls = 0;
         lastFp = fp;

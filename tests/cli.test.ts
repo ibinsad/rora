@@ -23,19 +23,24 @@ describe("CLI rora", () => {
     }
   });
 
-  test("init creates vault/workspaces and copies env only when missing", async () => {
+  test("init --dir: preview is read-only, --write creates, second write never overwrites", async () => {
     const dir = await mkdtemp(join(tmpdir(), "rora-init-"));
     try {
       await mkdir(join(dir, "data"), { recursive: true });
       await writeFile(join(dir, ".env.example"), "PORT=4000\n", "utf-8");
-      const res = runInit({ dir });
-      expect(res.created).toContain("data/vault/Inbox");
-      expect(res.env_copied).toBe(true);
+      // Commit 12: default mode is a read-only preview — nothing is created.
+      const preview = runInit({ dir });
+      expect(preview.mode).toBe("preview");
+      expect(await Bun.file(join(dir, ".env")).exists()).toBe(false);
+      expect(await Bun.file(join(dir, "data/vault/Inbox/.gitkeep")).exists()).toBe(false);
+      // --write creates the missing scaffold and copies .env from the example.
+      const res = runInit({ dir, write: true });
+      expect(res.created).toContain("data/vault/Inbox/.gitkeep");
       expect(await Bun.file(join(dir, ".env")).text()).toContain("PORT=4000");
-      // second run must not overwrite .env
+      // a second --write must not overwrite an existing .env
       await writeFile(join(dir, ".env"), "PORT=9999\n", "utf-8");
-      const res2 = runInit({ dir });
-      expect(res2.env_copied).toBe(false);
+      const res2 = runInit({ dir, write: true });
+      expect(res2.created).not.toContain(".env");
       expect(await Bun.file(join(dir, ".env")).text()).toContain("PORT=9999");
     } finally {
       await rm(dir, { recursive: true, force: true });

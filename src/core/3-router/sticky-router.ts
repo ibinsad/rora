@@ -109,6 +109,19 @@ export class StickyRouter {
     return entry;
   }
 
+  /**
+   * Commit 12: pure read — same result as get() but NEVER mutates LRU order,
+   * lastUsedAtMs or TTL state. Expired entries are reported as absent without
+   * being evicted. Used by the /v1/plan peek mode (zero side-effects).
+   */
+  peek(partition: string, key: string): StickyEntry | undefined {
+    const full = `${partition}#${key}`;
+    const entry = this.entries.get(full);
+    if (!entry) return undefined;
+    if (this.nowMs() - entry.insertedAtMs >= this.ttlMs) return undefined;
+    return entry;
+  }
+
   set(partition: string, key: string, targetId: string, klass: StickyClass): void {
     const full = `${partition}#${key}`;
     this.entries.delete(full);

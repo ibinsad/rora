@@ -386,6 +386,45 @@ export function createApp(deps: AppDeps = {}) {
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
 
+  // Commit 12: peek rejection reasons for /v1/plan?peek=true — read-only checks
+  // against live in-memory state (cooldown, breaker, cached GPU capacity),
+  // never mutations. Capability/family/tier/lora context comes ONLY from
+  // explicit request fields: the peek never invents routing context it
+  // cannot prove.
+  const peekRejectionReasons = (
+    body: PlanRequest,
+    raw: Record<string, unknown>,
+    engineName: string,
+    predictedModel: string,
+    path: string,
+    vramEstimate: number | "unknown",
+  ): string[] => {
+    const reasons: string[] = [];
+    // 1. Live per-engine 429 cooldown (pure read, monotonic clock).
+    if (rateCooldown.remainingMs(engineName) > 0) reasons.push("cooldown_429");
+    // 2. Circuit breaker open (peek() never transitions half-open).
+    if (breakers.get(engineName)?.peek() === false) reasons.push("circuit_open");
+    // 3. Privacy: a local_only request whose classified target is not local.
+    if (body.local_only === true && !["local", "ollama", "lmstudio", "gpu"].includes(engineName)) reasons.push("privacy_violation");
+    // 4. Required capabilities the predicted target cannot prove (plan-level
+    //    targets can only ever prove the local tool/JSON-schema subset).
+    const required = Array.isArray(raw.required_capabilities) && (raw.required_capabilities as unknown[]).every((c) => typeof c === "string")
+      ? (raw.required_capabilities as string[]) : null;
+    if (required && required.some((cap) => !["tools", "json_schema"].includes(cap))) reasons.push("missing_capability");
+    // 5. VRAM: only when the static model spec makes an estimate computable;
+    //    checkCapacity is a pure read of the cached GPU snapshot.
+    if (vramEstimate !== "unknown" && gpuGuard.checkCapacity(vramEstimate).ok === false) reasons.push("vram_insufficient");
+    // 6. Explicit excluded family matching the predicted target's family.
+    if (typeof raw.exclude_family === "string" && raw.exclude_family !== "" && raw.exclude_family === familyOf(predictedModel)) reasons.push("excluded_family");
+    // 7. Explicit LoRA adapter not proven verified.
+    if (typeof raw.lora_adapter === "string" && raw.lora_adapter !== "" && raw.lora_verified !== true) reasons.push("unverified_lora");
+    // 8. Explicit tier floor above the predicted path tier (fast=1, medium=2, slow=3).
+    const tierFloor = typeof raw.tier_floor === "number" ? raw.tier_floor : null;
+    const predictedTier = path === "fast" ? 1 : path === "medium" ? 2 : 3;
+    if (tierFloor !== null && predictedTier < tierFloor) reasons.push("tier_below_floor");
+    return reasons;
+  };
+
   const inventory = new ModelInventory({});
   const routing = inventory.getConfig();
   const optimizations = routing.optimizations;
@@ -482,58 +521,106 @@ export function createApp(deps: AppDeps = {}) {
   app.post("/v1/plan", async (c) => {
     const t0 = performance.now();
     let body: PlanRequest;
+    let raw: Record<string, unknown>;
     try {
-      const raw = await c.req.json();
+      raw = (await c.req.json()) as Record<string, unknown>;
       if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
       const flags = z.object({ local_only: z.boolean().optional(), privacy: z.enum(["local_only", "redact", "passthrough", "zdr"]).optional() }).parse(raw);
-      body = { ...(raw as PlanRequest), local_only: flags.local_only || flags.privacy === "local_only" };
+      body = { ...(raw as unknown as PlanRequest), local_only: flags.local_only || flags.privacy === "local_only" };
     } catch {
       return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }
 
+    // Commit 12: peek mode (query param or body flag) — zero side-effect: no
+    // trace, no span, no breaker/EWMA/sticky mutation, no cache write.
+    const peek = c.req.query("peek") === "true" || raw.peek === true;
     const plan = classify(body);
     const latency = Math.round((performance.now() - t0) * 100) / 100;
     const signals = detectL0(body.prompt);
 
-    // Build trace steps from actual execution.
-    const steps: TraceStep[] = [
-      { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
-      {
-        name: "L0 classify",
-        detail: Object.entries(signals).filter(([, v]) => v).map(([k]) => k).join(", ") || "no signals",
-        status: "ok",
-        ms: 0,
-      },
-      {
-        name: "privacy gate",
-        detail: `mode=${plan.privacy} (pii=${signals.pii_detected}, secrets=${signals.secrets_detected})`,
-        status: "ok",
-        ms: 0,
-      },
-      {
-        name: "path select",
-        detail: `${plan.path} (heavy=${signals.code_command || signals.vault_command || signals.coding_intent ? "yes" : "no"}, prep=${signals.long_prompt || signals.attachment ? "yes" : "no"})`,
-        status: "ok",
-        ms: 0,
-      },
-      {
-        name: "route target",
-        detail: `provider=${plan.target.provider} model=${plan.target.model} harness=${plan.target.harness}`,
-        status: "ok",
-        ms: 0,
-      },
-      { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
-    ];
-
-    const rec = recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
-        recordSpan("post_v1_plan", { "rora.path": plan.path, "rora.privacy": plan.privacy, "http.status_code": 200 }, latency);
-
-    const explain = c.req.header("X-ControlPlane-Explain") === "true";
-    if (explain) {
-      return c.json({ plan, explain: true });
+    if (peek) {
+      const engineName = (plan.target?.provider ?? "ollama").toLowerCase();
+      const predictedModel = plan.target?.model ?? resolveUpstreamModel(undefined, plan.path);
+      // Sticky affinity: pure peek. The key is derived exactly like the chat
+      // path (a plan body has no system prompt or tools) and StickyRouter.peek
+      // never promotes LRU order nor touches TTL/lastUsed state.
+      const stickyKeyResult = deriveStickyKey({
+        sessionId: typeof raw.session_id === "string" ? raw.session_id : null,
+        promptCacheKey: typeof raw.prompt_cache_key === "string" ? raw.prompt_cache_key : null,
+        system: "",
+        tools: [],
+        firstUserMessage: body.prompt,
+      });
+      const stickyPartition = optimizations.sticky_router && stickyKeyResult.key
+        ? stickyRouter.partition(plan.privacy, typeof raw.model === "string" && raw.model ? raw.model : "auto", activeContract().generation)
+        : null;
+      const stickyEntry = stickyPartition && stickyKeyResult.key ? stickyRouter.peek(stickyPartition, stickyKeyResult.key) : undefined;
+      // EWMA: score() decays a COPY of the stored samples — the live state stays untouched.
+      const ewmaState = ewmaScorer.score(engineName, predictedModel);
+      // VRAM estimate: only when the static model spec proves it; never a guess.
+      let vramEstimate: number | "unknown" = "unknown";
+      if (optimizations.vram_guard) {
+        const spec = routing.vram_models?.[predictedModel];
+        if (spec && Object.hasOwn(routing.vram_models!, predictedModel)) {
+          vramEstimate = gpuGuard.estimateRequestBytes({
+            weightsMb: spec.weights_nonresident_mb,
+            kvIncrementalTokens: Buffer.byteLength(JSON.stringify(raw)) + Number(process.env.RORA_LLM_MAX_TOKENS ?? 2048),
+            kvBytesPerToken: spec.kv_bytes_per_token, kvQuantFactor: spec.kv_quant_factor,
+            loraNonResidentMb: spec.lora_nonresident_mb, workspaceBytes: spec.workspace_bytes,
+          });
+        }
+      }
+      const reasons = peekRejectionReasons(body, raw, engineName, predictedModel, plan.path, vramEstimate);
+      return c.json({
+        profile: plan.path,
+        predictedTarget: plan.target,
+        stickyHit: stickyEntry !== undefined,
+        stickyTarget: stickyEntry?.targetId ?? null,
+        ewmaState,
+        vramEstimate,
+        effectiveEffort: plan.path === "fast" ? "low" : plan.path === "medium" ? "medium" : "high",
+        rejectionReasons: reasons,
+      });
     }
-    return c.json(plan);
-  });
+
+    const steps: TraceStep[] = [
+        { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
+        {
+          name: "L0 classify",
+          detail: Object.entries(signals).filter(([, v]) => v).map(([k]) => k).join(", ") || "no signals",
+          status: "ok",
+          ms: 0,
+        },
+        {
+          name: "privacy gate",
+          detail: `mode=${plan.privacy} (pii=${signals.pii_detected}, secrets=${signals.secrets_detected})`,
+          status: "ok",
+          ms: 0,
+        },
+        {
+          name: "path select",
+          detail: `${plan.path} (heavy=${signals.code_command || signals.vault_command || signals.coding_intent ? "yes" : "no"}, prep=${signals.long_prompt || signals.attachment ? "yes" : "no"})`,
+          status: "ok",
+          ms: 0,
+        },
+        {
+          name: "route target",
+          detail: `provider=${plan.target.provider} model=${plan.target.model} harness=${plan.target.harness}`,
+          status: "ok",
+          ms: 0,
+        },
+        { name: "emit response", detail: "200 OK", status: "ok", ms: latency },
+      ];
+
+      const rec = recordTrace((plan.privacy !== "passthrough" ? redactSensitiveText(body.prompt) : body.prompt).slice(0, 80), plan.path, plan.privacy, latency, null, steps);
+          recordSpan("post_v1_plan", { "rora.path": plan.path, "rora.privacy": plan.privacy, "http.status_code": 200 }, latency);
+
+      const explain = c.req.header("X-ControlPlane-Explain") === "true";
+      if (explain) {
+        return c.json({ plan, explain: true });
+      }
+      return c.json(plan);
+    });
 
   // --- OpenAI-compatible chat completions (Sprint 1) ---
 

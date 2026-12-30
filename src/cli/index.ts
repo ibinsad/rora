@@ -1,7 +1,7 @@
 /**
  * RORA CLI — doctor, init, plan. Deterministic and offline-first.
  */
-import { existsSync, readFileSync, mkdirSync, cpSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { classifyL0 } from "../core/2-planner/classifier";
@@ -13,6 +13,9 @@ import { runSmokeTest } from "./smoke-test";
 import { runRunnerCommand, formatJobResult } from "./run";
 import { runDoctor as runDoctorAsync } from "./doctor";
 import type { DoctorOptions } from "./doctor";
+import { runInit as runInitV12, formatInitResult } from "./init";
+import { runExplain, formatExplain } from "./explain";
+import { runStatus, formatStatus } from "./status";
 
 interface DoctorReport {
   bun_version: string;
@@ -53,25 +56,7 @@ export function runDoctor(cwd = process.cwd()): DoctorReport {
   };
 }
 
-export function runInit(opts: { dir?: string; cwd?: string } = {}): { created: string[]; env_copied: boolean } {
-  const base = opts.dir ?? opts.cwd ?? process.cwd();
-  const created: string[] = [];
-  for (const dir of ["data/vault/Inbox", "data/workspaces"]) {
-    const target = join(base, dir);
-    if (!existsSync(target)) {
-      mkdirSync(target, { recursive: true });
-      created.push(dir);
-    }
-  }
-  let envCopied = false;
-  const envPath = join(base, ".env");
-  const examplePath = join(base, ".env.example");
-  if (!existsSync(envPath) && existsSync(examplePath)) {
-    cpSync(examplePath, envPath);
-    envCopied = true;
-  }
-  return { created, env_copied: envCopied };
-}
+export { runInitV12 as runInit };
 
 export function runPlan(prompt: string): { plan: unknown; l1: unknown } {
   const plan = classifyL0({ prompt });
@@ -112,8 +97,14 @@ async function main(argv: string[]) {
   } else if (cmd === "init") {
     const dirIdx = argv.indexOf("--dir");
     const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
-    const res = runInit({ dir });
-    console.log(JSON.stringify(res));
+    const write = argv.includes("--write");
+    const force = argv.includes("--force");
+    const json = argv.includes("--json");
+    const res = runInitV12({ dir, write, force, json });
+    console.log(json ? JSON.stringify(res, null, 2) : formatInitResult(res));
+    // Exit 2: preview detected missing setup (read-only, actionable signal).
+    const missing = res.mode === "preview" && res.findings.some((f) => f.status === "missing");
+    process.exit(missing ? 2 : 0);
   } else if (cmd === "setup") {
     const dirIdx = argv.indexOf("--dir");
     const dir = dirIdx >= 0 ? argv[dirIdx + 1] : undefined;
@@ -198,8 +189,38 @@ async function main(argv: string[]) {
       console.log(JSON.stringify(result));
     }
     process.exit(result.exitCode);
+  } else if (cmd === "explain") {
+    const rest = argv.slice(3);
+    const gatewayIdx = rest.indexOf("--gateway");
+    const gatewayUrl = gatewayIdx >= 0 ? rest[gatewayIdx + 1] : undefined;
+    const json = rest.includes("--json");
+    const positional = rest.filter((a, i) => !a.startsWith("--") && !(i > 0 && rest[i - 1] === "--gateway"));
+    const prompt = positional.join(" ");
+    if (!prompt) {
+      console.error('usage: rora explain "<prompt>" [--gateway <url>] [--json]');
+      process.exit(1);
+    }
+    const res = await runExplain(prompt, { gatewayUrl, json });
+    console.log(formatExplain(res, json));
+    process.exit(0);
+  } else if (cmd === "status") {
+    const gatewayIdx = argv.indexOf("--gateway");
+    const dbIdx = argv.indexOf("--db");
+    const fmtIdx = argv.indexOf("--format");
+    const format = fmtIdx >= 0 ? (argv[fmtIdx + 1] as "json" | "text") : "text";
+    if (format !== "json" && format !== "text") {
+      console.error("error: --format must be 'json' or 'text'");
+      process.exit(1);
+    }
+    const res = await runStatus({
+      gatewayUrl: gatewayIdx >= 0 ? argv[gatewayIdx + 1] : undefined,
+      dbPath: dbIdx >= 0 ? argv[dbIdx + 1] : undefined,
+      format,
+    });
+    console.log(formatStatus(res, format));
+    process.exit(0);
   } else {
-    console.error("usage: rora doctor | init [--dir <path>] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\"");
+    console.error("usage: rora doctor | init [--dir <path>] [--write] [--force] [--json] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\" | explain \"<prompt>\" [--gateway <url>] [--json] | status [--gateway <url>] [--db <path>] [--format json|text]");
     process.exit(1);
   }
 }
