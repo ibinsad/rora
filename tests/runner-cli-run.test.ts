@@ -4,11 +4,14 @@
  * preflight failure against a closed loopback port.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { runRunnerCommand } from "../src/cli/run";
+import { parseContract } from "../src/runner/contract";
+import { JobStore } from "../src/runner/store";
 
 let root = "";
 let ws = "";
@@ -90,7 +93,60 @@ describe("rora run", () => {
   });
 });
 
+function assertPublishedBundle(workspace: string, jobId: string) {
+  const bundleDir = join(workspace, ".rora", "bundles", jobId);
+  const payloads = ["diff.patch", "review.json", "summary.json", "verify.log"];
+  expect(readdirSync(bundleDir).sort()).toEqual([...payloads, "privacy-receipt.json"].sort());
+  const receipt = JSON.parse(readFileSync(join(bundleDir, "privacy-receipt.json"), "utf8"));
+  expect(receipt.files).toEqual(Object.fromEntries(payloads.map(name => [
+    name, createHash("sha256").update(readFileSync(join(bundleDir, name))).digest("hex"),
+  ])));
+  expect(receipt.verifierIsolated).toBe(false);
+  expect(receipt.externalHostsContacted).toBeNull();
+  expect(receipt.egressBoundary).toBe("unknown");
+}
+
+test("rora run publishes the terminal Audit Bundle when an offline gateway refuses readiness", async () => {
+  const { contractPath } = setup();
+  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 503 }) });
+  try {
+    writeFileSync(contractPath, JSON.stringify(contractFixture({ gatewayBaseUrl: probe.url.origin })));
+    const result = await runRunnerCommand(["bun", "rora", "run", "--contract", contractPath], { cwd: root });
+    expect(result.exitCode).toBe(2);
+    assertPublishedBundle(ws, "job-cli");
+  } finally {
+    probe.stop(true);
+  }
+});
+
 describe("rora job", () => {
+  test("resume publishes the offline terminal audit bundle", async () => {
+    const { contractPath } = setup();
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 503 }) });
+    try {
+      const raw = contractFixture({ gatewayBaseUrl: probe.url.origin });
+      writeFileSync(contractPath, JSON.stringify(raw));
+      const parsed = parseContract(raw);
+      if (!parsed.ok) throw new Error("invalid test contract");
+      const store = new JobStore({ dbPath: join(ws, ".rora", "jobs.sqlite"), canonicalRoot: ws, lockRoot: false });
+      try {
+        store.registerJob({
+          jobId: "job-cli",
+          contractHash: createHash("sha256").update(JSON.stringify(parsed.contract)).digest("hex"),
+          capMicrousd: 0,
+        });
+      } finally {
+        store.close();
+      }
+      expect(existsSync(join(ws, ".rora", "bundles", "job-cli"))).toBe(false);
+      const result = await runRunnerCommand(["bun", "rora", "job", "resume", "job-cli", "--contract", contractPath], { cwd: root });
+      expect(result.command).toBe("job-resume");
+      expect(result.report).toMatchObject({ terminal: "BLOCKED", reason: expect.stringContaining("preflight failed") });
+      assertPublishedBundle(ws, "job-cli");
+    } finally {
+      probe.stop(true);
+    }
+  });
   test("list on empty store exits 0", async () => {
     setup();
     const res = await runRunnerCommand(["bun", "rora", "job", "list"], { cwd: root });

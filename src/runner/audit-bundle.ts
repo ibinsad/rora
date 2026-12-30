@@ -18,7 +18,7 @@
  * has demonstrably isolated egress (per audit pipeline). This bundle is staged for
  * private distribution.
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -50,8 +50,8 @@ interface AuditSummary {
 
 /** Sanitize and write the audit bundle files. */
 export function writeAuditBundle(opts: AuditBundleOptions): void {
-  const bundleDir = join(opts.workspacePath, ".rora", "bundles", opts.jobId);
-  mkdirSync(bundleDir, { recursive: true });
+  const parentDir = join(opts.workspacePath, ".rora", "bundles");
+  const bundleDir = join(parentDir, opts.jobId);
 
   const sanitizedSummary = sanitizeSummary(opts);
   const summaryJson = JSON.stringify(sanitizedSummary, null, 2);
@@ -66,18 +66,26 @@ export function writeAuditBundle(opts: AuditBundleOptions): void {
     { name: "review.json", content: sanitizedReview },
   ];
 
-  for (const file of files) {
-    const target = join(bundleDir, file.name);
-    writeFileSync(target, file.content);
-  }
-
   const manifest = buildPrivacyReceipt(files, {
     externalHostsContacted: opts.externalHostsContacted,
     egressBoundary: opts.egressBoundary,
     verifierIsolated: opts.verifierIsolated,
   });
   const manifestPath = join(bundleDir, "privacy-receipt.json");
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  const stage = mkdtempSync(join(parentDir, ".stage-"));
+  try {
+    for (const file of files) {
+      writeFileSync(join(stage, file.name), file.content, { flag: "wx", mode: 0o600 });
+    }
+    const diffApplicable = files.find((file) => file.name === "diff.patch")?.content === opts.diffPatch;
+    writeFileSync(join(stage, "privacy-receipt.json"), JSON.stringify({ ...manifest, diffApplicable }, null, 2), {
+      flag: "wx", mode: 0o600,
+    });
+    renameSync(stage, bundleDir);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 function sanitizeSummary(opts: AuditBundleOptions): AuditSummary {

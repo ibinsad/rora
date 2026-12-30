@@ -129,7 +129,14 @@ function runWrite(base: string, force: boolean): InitResult {
       finalContent = readFileSync(examplePath, "utf8");
     }
 
-    if (existsSync(target)) {
+    if (!existsSync(target)) {
+      writeFileSync(target, finalContent, { flag: "wx", mode: 0o600 });
+      created.push(rel);
+      findings.push({ path: rel, status: "ok", note: "created" });
+      continue;
+    }
+
+    {
       if (!force) {
         findings.push({ path: rel, status: "ok", note: "already exists" });
         continue;
@@ -140,7 +147,7 @@ function runWrite(base: string, force: boolean): InitResult {
         throw new Error(`refuse to overwrite existing backup: ${rel}.bak (remove it manually or choose a different --dir)`);
       }
       const original = readFileSync(target);
-      writeFileSync(bakPath, original);
+      writeFileSync(bakPath, original, { flag: "wx", mode: 0o600 });
       backed_up.push(rel);
     }
 

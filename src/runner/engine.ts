@@ -19,6 +19,7 @@
  *    missing or identical family ends BLOCKED.
  */
 import { createHash } from "node:crypto";
+import { redactSensitiveData } from "../core/1-ingress/privacy";
 import type { PersistentJobContract } from "./contract";
 import { writeAuditBundle } from "./audit-bundle";
 import { extractJson, parsePlanning, parseReviewing, type FileOp, type Planning } from "./schemas";
@@ -51,7 +52,7 @@ export interface EngineOptions {
   stallExemptForEmptyFileOps?: boolean;
   /**
    * Commit 12: sanitizer applied to every audit-bundle file before persisting
-   * (secrets redaction). Defaults to identity when not provided.
+   * Defaults to the ingress secret redactor when not provided.
    */
   auditBundleSanitize?: (text: string) => string;
 }
@@ -96,7 +97,7 @@ export class JobEngine {
     this.heartbeatMs = opts.heartbeatMs ?? Math.max(1, Math.floor(this.leaseMs / 3));
     this.stallLimit = opts.stallLimit ?? 3;
     this.stallExemptForEmptyFileOps = opts.stallExemptForEmptyFileOps ?? false;
-    this.auditBundleSanitize = opts.auditBundleSanitize ?? ((text: string) => text);
+    this.auditBundleSanitize = opts.auditBundleSanitize ?? ((text) => redactSensitiveData(text).redactedText);
     this.signal = opts.signal;
   }
 

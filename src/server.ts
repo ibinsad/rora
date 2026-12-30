@@ -552,7 +552,7 @@ export function createApp(deps: AppDeps = {}) {
         firstUserMessage: body.prompt,
       });
       const stickyPartition = optimizations.sticky_router && stickyKeyResult.key
-        ? stickyRouter.partition(plan.privacy, typeof raw.model === "string" && raw.model ? raw.model : "auto", activeContract().generation)
+        ? stickyRouter.partition(plan.privacy, typeof raw.model === "string" && raw.model ? raw.model : "auto", lastGeneration ?? "bootstrap")
         : null;
       const stickyEntry = stickyPartition && stickyKeyResult.key ? stickyRouter.peek(stickyPartition, stickyKeyResult.key) : undefined;
       // EWMA: score() decays a COPY of the stored samples — the live state stays untouched.
