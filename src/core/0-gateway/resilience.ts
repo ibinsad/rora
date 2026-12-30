@@ -80,6 +80,11 @@ export class CircuitBreaker {
       this.openedAt = Date.now();
     }
   }
+
+  /** Read-only consecutive-failure count for GET /v1/telemetry (Commit 13). */
+  failureCount(): number {
+    return this.failures;
+  }
 }
 
 /**

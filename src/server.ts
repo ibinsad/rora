@@ -1,6 +1,7 @@
 import { normalizeProviderPayload, resolveReasoningEffort, resolveSampling, gateEffort, gateSampling, checkMaxTokens, type EffortGateResult, type EffortContract } from "./core/3-router/param-normalizer";
 import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
 import { Hono } from "hono";
+import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
+import { LiveCounters } from "./core/4-telemetry/live-counters";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
@@ -167,6 +169,8 @@ export function redactIntoPlaceholders(content: unknown, map: Record<string, str
 }
 
 const STARTED_AT = Date.now();
+const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const LOCAL_HOST_RE = /^(127\.0\.0\.1|\[::1\]|localhost)(:\d{1,5})?$/;
 
 export function resolveUpstreamModel(requestedModel: string | undefined, routePath: "fast" | "medium" | "slow", env: Record<string, string | undefined> = process.env): string {
   const m = (requestedModel ?? "").trim();
@@ -320,6 +324,8 @@ export interface AppDeps {
   /** Commit 5: injectable canonical semantic cache for zero-access tests.
    * Same interface subset the relay uses (get/set). @internal */
   cache?: { get(key: string): { value: unknown; similarity?: number }; set(key: string, value: unknown): void };
+  /** Commit 13: injectable real peer address for local-only guard tests. @internal */
+  getPeerAddress?: () => string | null;
 }
 
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
@@ -385,6 +391,28 @@ export function createApp(deps: AppDeps = {}) {
   const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
+  const liveCounters = new LiveCounters();
+  // ---- Commit 13: local-only guard + read-only telemetry snapshot ----
+  // Peer is proven by the real socket (c.env.peerAddress) or an injected
+  // deps.getPeerAddress; forwarded headers are never trusted. In-memory
+  // app.request(...) calls carry no peer and stay compatible.
+  const localOnlyGuard = (c: Context): Response | undefined => {
+    const peer = deps.getPeerAddress?.() ?? c.env?.peerAddress ?? null;
+    if (peer !== null && !LOOPBACK_PEERS.has(peer)) {
+      return c.json({ error: { message: "forbidden: local only", type: "invalid_request_error", code: "forbidden_local" } }, 403);
+    }
+    const host = c.req.header("host");
+    if (host !== undefined && host !== "" && !LOCAL_HOST_RE.test(host)) {
+      return c.json({ error: { message: "forbidden: local host required", type: "invalid_request_error", code: "forbidden_local" } }, 403);
+    }
+    return undefined;
+  };
+  const telemetrySnapshot = () => ({
+    gpu: gpuGuard.getSnapshot(),
+    providers: { breakers: [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state, failures: cb.failureCount() })) },
+    routing: { live: liveCounters.routing(), ewma: ewmaScorer.entries(), t1: t1Guard.snapshot() },
+    costs: liveCounters.costs(),
+  });
 
   // Commit 12: peek rejection reasons for /v1/plan?peek=true — read-only checks
   // against live in-memory state (cooldown, breaker, cached GPU capacity),
@@ -432,8 +460,15 @@ export function createApp(deps: AppDeps = {}) {
     "x-rora-max-cost-microusd", "x-rora-exclude-family", "x-rora-allow-payg"] as const;
   inventory.start();
 
+  app.use("/admin/*", async (c, next) => { const g = localOnlyGuard(c); if (g !== undefined) return g; await next(); });
   app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner, routing: { recommendations: () => inventory.recommendations(), apply: (id) => inventory.apply(id), dismiss: (id) => inventory.dismiss(id) } }));
 
+  // ---- Commit 13: read-only telemetry endpoint ----
+  app.get("/v1/telemetry", (c) => {
+    const guard = localOnlyGuard(c);
+    if (guard !== undefined) return guard;
+    return c.json(telemetrySnapshot());
+  });
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
   );
@@ -583,6 +618,9 @@ export function createApp(deps: AppDeps = {}) {
       });
     }
 
+    const planGuard = localOnlyGuard(c);
+    if (planGuard !== undefined) return planGuard;
+    liveCounters.recordPlan(plan.path);
     const steps: TraceStep[] = [
         { name: "intake", detail: `prompt length=${body.prompt.length}`, status: "ok", ms: 0 },
         {
@@ -719,6 +757,7 @@ export function createApp(deps: AppDeps = {}) {
     const l1 = classifyL1(plan, prompt, body.messages.length);
     if (l1.recommendedPath !== plan.path) plan = { ...plan, path: l1.recommendedPath };
     path = plan.path;
+    liveCounters.recordPlan(plan.path);
     privacy = plan.privacy;
     stage("router");
 
@@ -767,6 +806,7 @@ export function createApp(deps: AppDeps = {}) {
     // v0.6.2 Task 2: a local_only request (body flag or classifier) must never be
     // labeled T2/T3 on the wire. Execution stays on the local tier and headers
     // mark T1 local explicitly (allow_local stays honored on fresh UNKNOWN).
+    liveCounters.recordTier(tierResolve.tier);
     const localOnlyRequest = body.local_only === true || plan.privacy === "local_only";
     const localOnlyRouteReason = `local_only -> local execution (GPU state=${gpuGuardState}, allow_local)`;
 
@@ -791,6 +831,8 @@ export function createApp(deps: AppDeps = {}) {
     }
 
     // A delegated /v1/messages request and all its attempts share one slot.
+    const inFlightGuard = localOnlyGuard(c);
+    if (inFlightGuard !== undefined) return inFlightGuard;
     if (inFlight >= maxInFlight) {
       return c.json({ error: { type: "upstream_error", code: "server_overloaded", message: "Server overloaded" } }, 503, { "Retry-After": "1" });
     }
@@ -1037,6 +1079,7 @@ export function createApp(deps: AppDeps = {}) {
     const sameRouteAffinity = !selectedProfile && affinity?.targetId === physicalKey(tierResolve.tier, providerLabel, resolvedModel)
       && breakers.get(selectedEngine.name)?.state !== "open" && rateCooldown.remainingMs(selectedEngine.name) === 0;
     c.header("X-Rora-Sticky-Hit", profileAffinity || sameRouteAffinity ? "1" : "0");
+    liveCounters.recordSticky(profileAffinity || sameRouteAffinity);
     const generation = Object.fromEntries(Object.entries({ model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty }).filter(([, v]) => v !== undefined));
     // Inject tier routing headers
     // v0.6.2 Task 2 (Caso B): on every local_only outcome the wire is marked
@@ -1280,6 +1323,7 @@ export function createApp(deps: AppDeps = {}) {
         const dispatchDenied = budget.spendAttempt(attemptId);
         if (dispatchDenied !== null) throw new Error(`dispatch_budget:${dispatchDenied}`);
         if (cascadeFromIndex >= 0) cascadeAttempts++;
+        if (cascadeFromIndex >= 0) liveCounters.recordCascade();
         const legStates = new Map<HedgeLeg, { reader?: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>; upstream: AbortController; cancelled?: boolean }>();
         let hedgeLaunched = false;
         const failedLegs = new Set<HedgeLeg>();
@@ -1484,6 +1528,7 @@ export function createApp(deps: AppDeps = {}) {
         if (body.stream) {
           if (hedgeDecision.eligible && secondary && ai === 0) {
             let extraSlot = false;
+            const cancelledLegs = new Set<HedgeLeg>();
             const commit = await raceSseHedge({
               delayMs: hedgeDecision.afterMs,
               signal: AbortSignal.any([abort.signal, exhausted.signal]),
@@ -1496,6 +1541,7 @@ export function createApp(deps: AppDeps = {}) {
                 return dispatchSseLeg(leg === "primary" ? first : secondary, leg, true);
               },
               cancel: (leg) => {
+                cancelledLegs.add(leg);
                 const state = legStates.get(leg);
                 if (state && !failedLegs.has(leg)) {
                   const target = leg === "primary" ? first : secondary;
@@ -1517,6 +1563,7 @@ export function createApp(deps: AppDeps = {}) {
             }).finally(() => { if (extraSlot) inFlight--; });
             const response = commit();
             response.headers.set("X-Rora-Hedged", hedgeLaunched ? "1" : "0");
+            liveCounters.recordHedge(hedgeLaunched, hedgeLaunched && !cancelledLegs.has("hedge"));
             return response;
           }
           const commit = await dispatchSseLeg(attempt, "primary", false);
@@ -1535,7 +1582,11 @@ export function createApp(deps: AppDeps = {}) {
       const completion = await meteredChat(engine);
       const pricing = profileContract?.pricing;
       const attemptCostUsd = estimateCostUsd(completion, pricing);
-      if (attemptCostUsd !== null) budget.addCost(attemptCostUsd);
+      if (attemptCostUsd !== null) {
+        budget.addCost(attemptCostUsd);
+        const frontierPricing = inventory.getProfiles().profiles.find((p) => p.id === "rora:autofrontier")?.pricing;
+        liveCounters.recordCost(attemptCostUsd, estimateCostUsd(completion, frontierPricing));
+      }
       breaker.recordSuccess();
       // local_only: bypass shared telemetry (buffer + optional OTLP egress).
       if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
@@ -1555,7 +1606,11 @@ export function createApp(deps: AppDeps = {}) {
             if (denial !== null) throw new Error(`dispatch_budget:${denial}`);
             const retry = await meteredChat(fallback);
             const retryCost = estimateCostUsd(retry, pricing);
-            if (retryCost !== null) budget.addCost(retryCost);
+            if (retryCost !== null) {
+              budget.addCost(retryCost);
+              const frontierPricing = inventory.getProfiles().profiles.find((p) => p.id === "rora:autofrontier")?.pricing;
+              liveCounters.recordCost(retryCost, estimateCostUsd(retry, frontierPricing));
+            }
             return retry.choices?.[0]?.message?.content ?? "";
           },
           (content) => verifyResponse(content, verifyMode),
@@ -1978,6 +2033,8 @@ export function createApp(deps: AppDeps = {}) {
   // --- Panel UI ---
 
   app.get("/", (c) => {
+    const rootGuard = localOnlyGuard(c);
+    if (rootGuard !== undefined) return rootGuard;
     try {
       const path = join(process.cwd(), "src", "panel", "index.html");
       const html = readFileSync(path, "utf-8");
@@ -1987,7 +2044,11 @@ export function createApp(deps: AppDeps = {}) {
     }
   });
 
-  app.get("/ui", (c) => c.html(renderDashboardHtml(PACKAGE_VERSION)));
+  app.get("/ui", (c) => {
+  const guard = localOnlyGuard(c);
+  if (guard !== undefined) return guard;
+  return c.html(renderDashboardHtml(PACKAGE_VERSION));
+});
 
   // v0.6.2 Task 1: expose the GpuGuard handle so the real bootstrap (and only
   // it) can start/stop polling without re-creating the guard. createApp itself
@@ -2040,7 +2101,9 @@ const port = Number(process.env.PORT ?? 4000);
 export default {
   hostname: host,
   port,
-  fetch: app.fetch,
+  // Commit 13: inject the real peer address so local-only routes can verify it.
+  fetch: (req: Request, server?: { requestIP(req: Request): { address: string } | null }) =>
+    app.fetch(req, { peerAddress: server?.requestIP(req)?.address ?? null }),
 };
 
 console.log(`[rora] control-plane listening on ${host}:${port} (v${PACKAGE_VERSION})`);

@@ -16,6 +16,7 @@ import type { DoctorOptions } from "./doctor";
 import { runInit as runInitV12, formatInitResult } from "./init";
 import { runExplain, formatExplain } from "./explain";
 import { runStatus, formatStatus } from "./status";
+import { runDashboard, parseDashboardArgs } from "./dashboard";
 
 interface DoctorReport {
   bun_version: string;
@@ -219,8 +220,16 @@ async function main(argv: string[]) {
     });
     console.log(formatStatus(res, format));
     process.exit(0);
+  } else if (cmd === "dashboard") {
+    const opts = parseDashboardArgs(argv.slice(3));
+    try {
+      await runDashboard(opts);
+    } catch (e) {
+      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
   } else {
-    console.error("usage: rora doctor | init [--dir <path>] [--write] [--force] [--json] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\" | explain \"<prompt>\" [--gateway <url>] [--json] | status [--gateway <url>] [--db <path>] [--format json|text]");
+    console.error("usage: rora doctor | init [--dir <path>] [--write] [--force] [--json] | setup [--yes] [--json] [--detailed] [--restore] [--rescan] [--review] [--dir <path>] | connect [agent] [--json] [--url <url>] [--model <model>] [--key <key>] | up [--docker] [--profile <a,b>] [--no-worker] [--open] [--self-test] [--dir <path>] | plan \"<prompt>\" | explain \"<prompt>\" [--gateway <url>] [--json] | status [--gateway <url>] [--db <path>] [--format json|text] | dashboard [--port <p>] [--gateway <url>] [--db <path>] [--state-dir <dir>]");
     process.exit(1);
   }
 }

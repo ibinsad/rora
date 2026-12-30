@@ -98,4 +98,14 @@ export class EwmaScorer {
   }
 
   stats() { return { targets: this.states.size, censored: this.censored }; }
+
+  /** Read-only snapshot of observed target+version pairs for GET /v1/telemetry (Commit 13). */
+  entries(): Array<EwmaScore & { target: string; version: string }> {
+    const out: Array<EwmaScore & { target: string; version: string }> = [];
+    for (const [key] of this.states) {
+      const [target, version] = JSON.parse(key) as [string, string];
+      out.push({ target, version, ...this.score(target, version) });
+    }
+    return out;
+  }
 }
