@@ -43,9 +43,21 @@ export function responsesToOpenAiRequest(body: Record<string, unknown>): Record<
  * Real usage is propagated; usage is omitted when upstream provided none (no fabricated zeros). */
 export function openAiToResponsesResponse(oai: Record<string, unknown>, requestedModel: string): Record<string, unknown> {
   const choices = Array.isArray(oai.choices) ? oai.choices : [];
-  const first = choices[0] as { message?: { content?: unknown } } | undefined;
+  const first = choices[0] as { message?: { content?: unknown; tool_calls?: unknown; reasoning_content?: unknown } } | undefined;
   const rawText = first?.message?.content;
   const text = typeof rawText === "string" ? rawText : "";
+
+  const output: unknown[] = [];
+  if (typeof first?.message?.reasoning_content === "string" && first.message.reasoning_content.length > 0) {
+    output.push({ type: "reasoning", summary: [{ type: "summary_text", text: first.message.reasoning_content }] });
+  }
+  output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+  // Commit 11b: tool_calls -> Responses function_call output items (real IDs, no fabrication).
+  if (Array.isArray(first?.message?.tool_calls)) {
+    for (const tc of first!.message!.tool_calls as { id?: unknown; function?: { name?: unknown; arguments?: unknown } }[]) {
+      output.push({ type: "function_call", call_id: typeof tc.id === "string" ? tc.id : "call_1", name: typeof tc.function?.name === "string" ? tc.function.name : "", arguments: typeof tc.function?.arguments === "string" ? tc.function.arguments : "{}" });
+    }
+  }
 
   const response: Record<string, unknown> = {
     id: `resp_${randomUUID()}`,
@@ -53,12 +65,14 @@ export function openAiToResponsesResponse(oai: Record<string, unknown>, requeste
     created_at: Math.floor(Date.now() / 1000),
     status: "completed",
     model: requestedModel,
-    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+    output,
     output_text: text,
   };
 
-  // Propagate real usage only; never fabricate zeros.
-  const usage = oai.usage as { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } | undefined;
+  // Propagate real usage only; never fabricate zeros. Real shapes vary:
+  // top-level `usage` (OpenAI) or per-choice `usage` (openai-compat backends).
+  const choiceUsage = Array.isArray(oai.choices) ? (oai.choices[0] as { usage?: unknown } | undefined)?.usage : undefined;
+  const usage = (oai.usage ?? choiceUsage) as { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } | undefined;
   if (usage && (typeof usage.prompt_tokens === "number" || typeof usage.completion_tokens === "number" || typeof usage.total_tokens === "number")) {
     response.usage = {
       prompt_tokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0,
@@ -78,6 +92,17 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   let buffer = "";
   let started = false;
   let finished = false;
+  let responseId = "resp_" + randomUUID();
+  let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
+  // Commit 11b: sequential output items (message text / reasoning / function_call).
+  let openKind: "message" | "reasoning" | "function" | null = null;
+  let outputIndex = 0;
+  const toolIndexById = new Map<string, number>();
+  const toolItemIdById = new Map<string, string>();
+  let textAcc = "";
+  let reasoningAcc = "";
+  const toolNameById = new Map<string, string>();
+  const toolArgsById = new Map<string, string>();
 
   const out: Uint8Array[] = [];
 
@@ -91,7 +116,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
     emit("response.created", {
       type: "response.created",
       response: {
-        id: "resp_" + randomUUID(),
+        id: responseId,
         object: "response",
         model: requestedModel,
         status: "in_progress",
@@ -99,16 +124,49 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
     });
   };
 
+  const closeItem = () => {
+    if (openKind === null) return;
+    if (openKind === "function") {
+      const callId = [...toolItemIdById.keys()].length > 0 ? [...toolItemIdById.keys()].at(-1)! : "";
+      emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "function_call", call_id: callId, name: toolNameById.get(callId) ?? "", arguments: toolArgsById.get(callId) ?? "" } });
+    } else if (openKind === "message") {
+      emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "message", role: "assistant", content: [{ type: "output_text", text: textAcc }] } });
+    } else if (openKind === "reasoning") {
+      emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "reasoning", summary: [{ type: "summary_text", text: reasoningAcc }] } });
+    }
+    openKind = null;
+  };
+
+  const openItem = (kind: "message" | "reasoning" | "function", id?: string) => {
+    // Parallel function calls with distinct ids must open separate output items.
+    const isNewFunction = kind === "function" && id !== undefined && !toolIndexById.has(id);
+    if (openKind === kind && !isNewFunction) return;
+    closeItem();
+    openKind = kind;
+    outputIndex++;
+    if (kind === "message") {
+      emit("response.output_item.added", { type: "response.output_item.added", response_id: responseId, output_index: outputIndex, item: { type: "message", role: "assistant", content: [] } });
+    } else if (kind === "reasoning") {
+      emit("response.output_item.added", { type: "response.output_item.added", response_id: responseId, output_index: outputIndex, item: { type: "reasoning", summary: [] } });
+    } else {
+      const itemId = "fc_" + randomUUID();
+      if (id !== undefined) toolItemIdById.set(id, itemId);
+      emit("response.output_item.added", { type: "response.output_item.added", response_id: responseId, output_index: outputIndex, item: { type: "function_call", call_id: id ?? "call_1", name: "", arguments: "" } });
+    }
+  };
+
   const finishResponse = () => {
     if (finished) return;
     finished = true;
+    closeItem();
     emit("response.completed", {
       type: "response.completed",
       response: {
-        id: "resp_" + randomUUID(),
+        id: responseId,
         object: "response",
         model: requestedModel,
         status: "completed",
+        ...(upstreamUsage ? { usage: { prompt_tokens: upstreamUsage.prompt_tokens ?? 0, completion_tokens: upstreamUsage.completion_tokens ?? 0, total_tokens: upstreamUsage.total_tokens ?? 0 } } : {}),
       },
     });
   };
@@ -142,16 +200,45 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
               return;
             }
             try {
-              const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown } }[] };
+              const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
               startResponse();
+              if (delta.choices && delta.choices[0] && delta.choices[0].usage) {
+                upstreamUsage = {
+                  prompt_tokens: typeof delta.choices[0].usage.prompt_tokens === "number" ? delta.choices[0].usage.prompt_tokens : undefined,
+                  completion_tokens: typeof delta.choices[0].usage.completion_tokens === "number" ? delta.choices[0].usage.completion_tokens : undefined,
+                  total_tokens: typeof delta.choices[0].usage.total_tokens === "number" ? delta.choices[0].usage.total_tokens : undefined,
+                };
+              }
               const c = delta.choices?.[0]?.delta?.content;
               if (typeof c === "string" && c.length > 0) {
-                emit("response.output_text.delta", {
-                  type: "response.output_text.delta",
-                  response_id: "resp_" + randomUUID(),
-                  index: 0,
-                  delta: { type: "text_delta", text: c },
-                });
+                openItem("message");
+                textAcc += c;
+                emit("response.output_text.delta", { type: "response.output_text.delta", response_id: responseId, output_index: outputIndex, delta: c });
+              }
+              const rc = delta.choices?.[0]?.delta?.reasoning_content;
+              if (typeof rc === "string" && rc.length > 0) {
+                openItem("reasoning");
+                reasoningAcc += rc;
+                emit("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", response_id: responseId, output_index: outputIndex, summary_index: 0, delta: rc });
+              }
+              const tcs = delta.choices?.[0]?.delta?.tool_calls;
+              if (Array.isArray(tcs)) {
+                for (const call of tcs) {
+                  const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
+                  if (id !== undefined && !toolIndexById.has(id)) {
+                    openItem("function", id);
+                    toolIndexById.set(id, outputIndex);
+                    if (typeof call.function?.name === "string") toolNameById.set(id, call.function.name);
+                    toolArgsById.set(id, "");
+                  } else if (id === undefined && openKind !== "function") {
+                    openItem("function");
+                  }
+                  const args = call.function?.arguments;
+                  if (typeof args === "string" && args.length > 0 && id !== undefined) {
+                    toolArgsById.set(id, (toolArgsById.get(id) ?? "") + args);
+                    emit("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", response_id: responseId, output_index: toolIndexById.get(id) ?? outputIndex, item_id: toolItemIdById.get(id) ?? "fc_1", delta: args });
+                  }
+                }
               }
             } catch {
               // skip malformed SSE payload

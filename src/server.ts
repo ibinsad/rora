@@ -950,7 +950,7 @@ export function createApp(deps: AppDeps = {}) {
     const sameRouteAffinity = !selectedProfile && affinity?.targetId === physicalKey(tierResolve.tier, providerLabel, resolvedModel)
       && breakers.get(selectedEngine.name)?.state !== "open" && rateCooldown.remainingMs(selectedEngine.name) === 0;
     c.header("X-Rora-Sticky-Hit", profileAffinity || sameRouteAffinity ? "1" : "0");
-    const generation = { model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
+    const generation = Object.fromEntries(Object.entries({ model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty }).filter(([, v]) => v !== undefined));
     // Inject tier routing headers
     // v0.6.2 Task 2 (Caso B): on every local_only outcome the wire is marked
     // T1 local + explicit privacy — never T2/T3 "free" labels — while routing

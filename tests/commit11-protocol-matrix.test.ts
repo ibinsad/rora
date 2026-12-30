@@ -109,8 +109,9 @@ for (const path of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) {
       expect(text).toContain("event: response.created");
       expect(text).toContain("event: response.output_text.delta");
       expect(text).toContain("event: response.completed");
-      expect(text).toContain('"text":"ab"');
-      expect(text).toContain('"text":"cd"');
+      expect(text).toContain('"delta":"ab"');
+      expect(text).toContain('"delta":"cd"');
+      expect(text).toContain('"text":"abcd"');
     } else if (path === "/v1/chat/completions") {
       expect(text).toContain('"content":"ab"');
       expect(text).toContain('"content":"cd"');

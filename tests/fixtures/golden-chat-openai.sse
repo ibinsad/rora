@@ -1,0 +1,11 @@
+data: {"choices":[{"delta":{"reasoning_content":"penso"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather","arguments":"{\"ci"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"ty\":\"ROME\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"get_time","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"content":"fatto"},"finish_reason":"tool_calls","usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}]}
+
+data: [DONE]

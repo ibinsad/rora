@@ -1,0 +1,45 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_FIXTURE","object":"response","model":"rora-fast","status":"in_progress"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","response_id":"resp_FIXTURE","output_index":1,"item":{"type":"reasoning","summary":[]}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","response_id":"resp_FIXTURE","output_index":1,"summary_index":0,"delta":"penso"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","response_id":"resp_FIXTURE","output_index":1,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"penso"}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","response_id":"resp_FIXTURE","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","response_id":"resp_FIXTURE","output_index":2,"item_id":"fc_FIXTURE","delta":"{\"ci"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","response_id":"resp_FIXTURE","output_index":2,"item_id":"fc_FIXTURE","delta":"ty\":\"ROME\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","response_id":"resp_FIXTURE","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"ROME\"}"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","response_id":"resp_FIXTURE","output_index":3,"item":{"type":"function_call","call_id":"call_2","name":"","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","response_id":"resp_FIXTURE","output_index":3,"item_id":"fc_FIXTURE","delta":"{}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","response_id":"resp_FIXTURE","output_index":3,"item":{"type":"function_call","call_id":"call_2","name":"get_time","arguments":"{}"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","response_id":"resp_FIXTURE","output_index":4,"item":{"type":"message","role":"assistant","content":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","response_id":"resp_FIXTURE","output_index":4,"delta":"fatto"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","response_id":"resp_FIXTURE","output_index":4,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fatto"}]}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_FIXTURE","object":"response","model":"rora-fast","status":"completed","usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}}
+
