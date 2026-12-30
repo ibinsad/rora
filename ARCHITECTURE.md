@@ -1,6 +1,6 @@
-# RORA Architecture — v0.1.0-pre-alpha
+# RORA Architecture — v0.9.0
 
-> ⚠️ **Status: specification, not implementation.** This document is the authoritative *blueprint* of the Router of Routers Architecture. Only the L0 deterministic funnel, `/health`, `/v1/plan` dry-run planner, core contracts and modular Docker profiles are implemented (see README "Implementation Status"). The hexagonal layering, Fast/Slow Path engines, evolution/radar workers, admin API and CLI bootstrap described below are planned targets, not shipped code.
+> ⚠️ **Status: blueprint + shipped core.** This document is the authoritative *blueprint* of the Router of Routers Architecture. Implemented as of v0.9.0: gateway HTTP surface (`/health`, `/v1/plan`, `/v1/chat/completions`, `/v1/telemetry`, `/admin/*`, `/ui`), planner + router core (`src/core/2-planner`, `3-router`), local runner orchestration (`src/runner/`), audit bundle + privacy receipt, separate authenticated dashboard (`src/dashboard/`) and CLI bootstrap (`src/cli/`). Hexagonal adapters, evolution/radar workers, `/v1/responses` and `WS /live` remain planned targets (see README "Implementation Status").
 
 Technical specification of the Router of Routers Architecture (RORA), a self-hosted AI Control Plane. This document is the authoritative blueprint; `config/stack-registry.yaml`, `docker-compose.yml` and this file must stay in sync with the repository list below.
 
@@ -40,17 +40,19 @@ Monitored candidates tracked by `radar/`: `metrum-ai/router`, `ruvnet/metaharnes
 
 ## 2. API and Admin Endpoints (`src/server.ts` & `src/admin-api/`)
 
-Operational in Pre-Alpha:
+Operational in v0.9.0:
 
 - `GET /health` — liveness probe, returns `{ status, service, version }`.
-- `POST /v1/plan` — dry-run of the planner; supports header `X-ControlPlane-Explain: true` to include per-dimension decision traces.
+- `POST /v1/plan` — dry-run of the planner; supports header `X-ControlPlane-Explain: true` to include per-dimension decision traces; `X-Rora-Plan-Peak: true` for pure peek (no state mutation).
+- `POST /v1/chat/completions` — OpenAI-compatible chat endpoint backed by Fast/Slow Path engines (sticky router, EWMA, hedging, cascade, VRAM guard).
+- `GET /v1/telemetry` — read-only in-memory aggregates (gpu, providers, routing, costs) behind local peer/Host guard.
+- `/admin/*` (in `src/admin-api/`): HITL approval, Shadow Eval dashboard, radar upgrade approval, quota overrides, tuning & flywheel.
+- `GET /` and `GET /ui` — embedded control-plane UI behind local guard.
 
 Planned (not yet implemented):
 
-- `POST /v1/chat/completions` — OpenAI-compatible chat endpoint backed by Fast/Slow Path engines.
 - `POST /v1/responses` — Responses API surface.
 - `WS /live` — streaming audio/multimodal channel.
-- `/admin/*` (in `src/admin-api/`): HITL approval, Shadow Eval dashboard, radar upgrade approval, quota overrides.
 
 ## 3. Performance: Fast Path vs Slow Path + L0/L1/L2 Funnel
 
@@ -125,11 +127,11 @@ The `ExecutionPlan` (Zod schema in `src/core/2-planner/schema.ts`) carries all r
 - `prompt-regression.ts` — prompt regression suite.
 - `chaos-resilience.ts` — fault injection.
 
-## 6. Bootstrap CLI (Planned)
+## 6. Bootstrap CLI (Implemented subset)
 
-- `rora init` — hardware/RAM/GPU detection and config generation.
-- `rora up` — download and start Docker profiles.
-- `rora doctor` — layer diagnostics and Obsidian permission checks.
+- `rora doctor` — layer diagnostics and Obsidian permission checks (implemented).
+- `rora status`, `rora explain`, `rora run`, `rora job resume`, `rora dashboard` — implemented (runner, explainability, bounded jobs, authenticated dashboard).
+- `rora init`, `rora up` — planned (hardware detection + Docker profile bootstrap).
 
 Intentional security limits: installing Docker/GPU drivers, entering external API keys, and confirming local paths (`OBSIDIAN_VAULT_PATH`, `WORKSPACES_PATH`) remain manual operator actions.
 
