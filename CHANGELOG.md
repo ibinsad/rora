@@ -1,3 +1,11 @@
+## [0.9.0] - 2026-12-30
+
+### Added
+- Local runner: policy-gated bounded jobs (`rora run`, `rora job resume`, `rora status`, `rora explain`), pure peek `POST /v1/plan`, audit bundle + privacy receipt on every terminal state, presets (`fix-tests`, `refactor-safe`, `audit-readonly`).
+- Telemetry: read-only `GET /v1/telemetry` (gpu, providers, routing, costs) with bounded live counters; local peer/Host guards on telemetry, detailed plan, admin, `/` and `/ui`.
+- Separate authenticated dashboard (`rora dashboard`, 127.0.0.1:4010): one-shot bootstrap secret with Windows ACL verification, RAM sessions, CSRF + exact Host/Origin on mutations, telemetry proxy, jobs list, SHA-256-verified bundle reader, persisted abort.
+- Version bumped to `0.9.0`; README status and scope updated.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

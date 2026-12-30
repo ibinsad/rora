@@ -6,14 +6,14 @@ RORA gives you one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1` in f
 
 > **Why "RORA"?** Router of Routers Architecture: it coordinates multiple routers, local runners and cloud models behind a single interface, picking the fastest, cheapest or most private path per request.
 
-**Status:** v0.5.0 — Bun + TypeScript, tests passing.
+**Status:** v0.9.0 — Bun + TypeScript, tests passing.
 
-## What's in v0.5.0
+## What's in v0.9.0
 
-- **Stream-aware `tool_call_id` registry:** bounded TTL/LRU registry that reassembles incremental SSE tool calls without buffering the whole stream.
-- **Deterministic bounded in-memory anti-replay:** atomic reservations bound to the causal prefix, multi-turn history preserved, HTTP 400 traced on replay/model mismatch.
-- **Canonical cache isolation:** reordered JSON keys still HIT, generation parameters stay separate (MISS), SSE and tool-calling requests are always BYPASS.
-- **Isolated gateway benchmark:** `bench/gateway.ts` runs the real `src/server.ts` against a deterministic local mock upstream — 50 non-stream MISS + 50 SSE BYPASS, P95 `0.682 ms` / `0.611 ms` (gate < 15 ms), RSS peak `63.29 MB` (gate < 100 MB), `199/199` tests passing.
+- **Local runner orchestration:** `rora run` executes bounded coding jobs against a policy-gated workspace (cap microusd, file-op budget, stall guard, fencing token, abort), with `rora job resume`, `rora status`, `rora explain` and pure peek `POST /v1/plan`.
+- **Audit Bundle + Privacy Receipt:** every terminal state publishes a SHA-256-manifested bundle (`summary.json`, `diff.patch`, `verify.log`, `review.json`, `privacy-receipt.json`) sanitized for secrets.
+- **Telemetry & local dashboard:** read-only `GET /v1/telemetry` (gpu/providers/routing/costs, live counters bounded) behind peer/Host local guards, plus a separate authenticated dashboard (`rora dashboard`, 127.0.0.1:4010) with one-shot bootstrap auth, ACL-verified secret file, jobs panel, verified bundle reader and abort.
+- **Gateway hardening:** Fast/Slow routing with sticky + EWMA + hedging + cascade, semantic cache isolation, stream-aware tool registry, anti-replay, isolated benchmark `bench/gateway.ts`.
 
 ## Quick Start & Verification
 
@@ -61,9 +61,9 @@ Supported clients: `cursor`, `hermes`, `open-webui`, `opencode`, `continue`, `ro
 ## Current Scope & Roadmap
 
 - **Runtime LoRA loading:** `.loras/` is detected and tracked in `model-profiles.yaml` and `/admin/tuning`, while dynamic loading for individual runners is planned.
-- **Status:** young project (v0.5.0), designed for local use and active experimentation on coding agents.
+- **Status:** young project (v0.9.0), designed for local use and active experimentation on coding agents.
 
-## Known Limitations (v0.5.0)
+## Known Limitations (v0.9.0)
 
 - The `tool_call_id` registry is in-memory only: entries are lost on restart and subject to TTL expiry / LRU eviction once settled.
 - Untracked tool results are fail-open with a structured `tool_call_untracked_fail_open` trace.
