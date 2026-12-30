@@ -19,6 +19,7 @@ export function loadApps(path?: string): AppGrant[] {
 
 export interface AuthResult {
   ok: boolean;
+  authenticatedAppId?: string;
   status?: 401 | 429;
   error?: { message: string; type: string; code: string };
 }
@@ -43,12 +44,13 @@ export class GatewayAuthBudget {
     if (key && app?.virtual_key && app.virtual_key !== key) {
       return { ok: false, status: 401, error: { message: "invalid api key", type: "authentication_error", code: "invalid_key" } };
     }
-    if (!this.required) return { ok: true };
+    const identity = key && app?.virtual_key === key ? { authenticatedAppId: app.id } : {};
+    if (!this.required) return { ok: true, ...identity };
     if (!key) return { ok: false, status: 401, error: { message: "missing api key", type: "authentication_error", code: "missing_key" } };
     if (!app) {
       return { ok: false, status: 401, error: { message: "unknown app or key", type: "authentication_error", code: "unknown_key" } };
     }
-    return { ok: true };
+    return { ok: true, ...identity };
   }
 
   budgetCheck(appId: string | undefined): AuthResult {

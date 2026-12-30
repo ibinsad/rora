@@ -41,6 +41,15 @@ export const routingConfigSchema = z.object({
   }),
   ranking: z.record(z.string(), z.array(rankingEntrySchema)),
   rescan: z.object({ interval_hours: z.number().positive().default(6), max_recommendations: z.number().int().positive().default(50) }),
+  optimizations: z.object({
+    sticky_router: z.boolean().default(false),
+    ewma_scorer: z.boolean().default(false),
+    vram_guard: z.boolean().default(true),
+    allow_duplicate: z.boolean().default(false),
+    hedge_after_ms: z.number().int().min(0).default(0),
+    cascade_on_schema_error: z.boolean().default(false),
+    cascade_max_attempts: z.number().int().min(1).max(3).default(1),
+  }).default({}),
 });
 export type RoutingConfig = z.infer<typeof routingConfigSchema>;
 
@@ -63,6 +72,7 @@ export function defaultRoutingConfig(): RoutingConfig {
       low_cost: [{ pattern: ".*", priority: 1 }],
     },
     rescan: { interval_hours: 6, max_recommendations: 50 },
+    optimizations: {},
   });
 }
 
@@ -245,6 +255,8 @@ export class ModelInventory {
     const ranked = rankCandidates(candidates, cfg.ranking[tier] ?? []);
     return { model: ranked[0]?.id ?? null, provider: ranked[0]?.provider };
   }
+
+  getConfig(): RoutingConfig { return this.loadConfig(); }
 
   private loadConfig(): RoutingConfig {
     if (existsSync(this.opts.configPath)) {

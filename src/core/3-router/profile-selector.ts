@@ -107,7 +107,7 @@ export interface SelectionQuery {
 }
 
 export type SelectionOutcome =
-  | { kind: "selected"; target: SelectableTarget; profile: ProfileId; considered: number }
+  | { kind: "selected"; target: SelectableTarget; available: readonly SelectableTarget[]; profile: ProfileId; considered: number }
   | { kind: "invalid_exclude_family"; detail: string }
   | { kind: "exclude_family_required"; profile: ProfileId }
   | { kind: "cooldown_429"; retryAfterSec: number; blockedCount: number; profile: ProfileId }
@@ -241,7 +241,7 @@ export function selectTarget(query: SelectionQuery, candidates: readonly Selecta
     if (!passesProfileContract(query, target, privacy)) continue;
     if (!honorsPrivacy(privacy, target)) continue;
     if (query.tierFloor !== undefined && target.tier < query.tierFloor) continue;
-    if (query.profile === "rora:verify" && query.excludeFamily && target.family === query.excludeFamily) continue;
+    if (query.excludeFamily && target.family === query.excludeFamily) continue;
     if (query.requiredCapabilities) {
       let ok = true;
       for (const cap of query.requiredCapabilities) {
@@ -285,7 +285,7 @@ export function selectTarget(query: SelectionQuery, candidates: readonly Selecta
 
   if (available.length > 0) {
     const ordered = orderCandidates(available);
-    return { kind: "selected", target: ordered[0], profile: query.profile, considered: eligible.length };
+    return { kind: "selected", target: ordered[0], available: ordered, profile: query.profile, considered: eligible.length };
   }
 
   // Entire eligible set blocked by 429 cooldowns → 429 + Retry-After.

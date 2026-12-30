@@ -50,9 +50,17 @@ export class CircuitBreaker {
     private readonly halfOpenMax = 1,
   ) {}
 
+  peek(): boolean {
+    return this.state === "closed" || (this.state === "open" && Date.now() >= this.openedAt + this.cooldownMs);
+  }
+
+  cancelProbe(): void {
+    if (this.state === "half-open") this.state = "open";
+  }
+
   allow(): boolean {
     if (this.state === "closed") return true;
-    if (Date.now() >= this.openedAt + this.cooldownMs) {
+    if (this.peek()) {
       this.state = "half-open";
       this.halfOpenTries = 0;
       return true;

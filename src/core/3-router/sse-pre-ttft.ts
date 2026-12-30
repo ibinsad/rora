@@ -1,5 +1,17 @@
+export function hasUsefulSseDelta(event: unknown): boolean {
+  if (!event || typeof event !== 'object' || !('choices' in event) || !Array.isArray(event.choices)) return false;
+  return event.choices.some(choice => {
+    const delta = choice?.delta;
+    return delta && (['content', 'reasoning', 'reasoning_content'].some(key =>
+      typeof delta[key] === 'string' && delta[key].length > 0) ||
+      (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) ||
+      (delta.function_call && (delta.function_call.name || delta.function_call.arguments)));
+  });
+}
+
 // Buffer the prefix without re-encoding it. A stream is committed only at a complete event.
-export async function readSsePrefix(reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal, maxPreTtftBytes = 64 * 1024) {
+export async function readSsePrefix(reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal, maxPreTtftBytes = 64 * 1024, usefulOnly = false, onUseful?: () => void) {
+  maxPreTtftBytes = Math.min(maxPreTtftBytes, 65536);
   const chunks: Uint8Array[] = [];
   const decoder = new TextDecoder();
   let pending = '', bytes = 0;
@@ -30,7 +42,9 @@ export async function readSsePrefix(reader: import("node:stream/web").ReadableSt
         let event;
         try { event = JSON.parse(data); } catch { throw new Error('pre_ttft_invalid'); }
         if (!event || typeof event !== 'object' || event.error || event.type === 'error') throw new Error('pre_ttft_error');
-        if (event.type !== 'ping') {
+        const useful = hasUsefulSseDelta(event);
+        if (useful) onUseful?.();
+        if (event.type !== 'ping' && (!usefulOnly || useful)) {
           chunks.push(value);
           return chunks;
         }

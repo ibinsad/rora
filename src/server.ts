@@ -14,9 +14,15 @@ import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
 import { resolveTierSynchronous, type TierName, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
+import { StickyRouter, deriveStickyKey, type StickyClass } from "./core/3-router/sticky-router";
+import { EwmaScorer } from "./core/3-router/ewma-scorer";
+import { checkSchemaSupport, validateAgainstSchema, validateToolCalls } from "./core/3-router/schema-validator";
+import { DispatchBudget, targetIdentity } from "./core/3-router/dispatch-budget";
+import { hedgeEligible, raceSseHedge, type HedgeLeg } from "./core/3-router/hedge";
+import { cascadeSupported, decideCascade } from "./core/3-router/cascade";
 import { type ProfileContract } from "./core/3-router/models";
 import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
-import { GpuGuard, type GpuSnapshot } from "./core/3-router/gpu-guard";
+import { GpuGuard, type GpuSnapshot, type VramEstimateInput } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
 import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
 import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
@@ -54,6 +60,7 @@ import {
   resolveCloudTarget,
   createCloudEngine,
   getCloudFallbacks,
+  type CloudTarget,
   listConfiguredCloudProviders,
   isFailoverEligibleError,
 } from "./adapters/routers/cloud";
@@ -176,13 +183,15 @@ export function resolveUpstreamModel(requestedModel: string | undefined, routePa
  * concrete demand exists. Capabilities are credited ONLY when the surface
  * really supports them (local OpenAI-compatible engines: tools + json_schema).
  */
+type DispatchTarget = SelectableTarget & { cloud?: CloudTarget };
+
 function buildSelectableTargets(params: {
   principalModel: string;
   localModel: string;
   principalProvider: string;
   gpuState: GpuState;
-}): SelectableTarget[] {
-  const targets: SelectableTarget[] = [];
+}): DispatchTarget[] {
+  const targets: DispatchTarget[] = [];
   const principalLocal = ["ollama", "lmstudio", "local", "gpu"].includes(params.principalProvider);
   // T0 principal.
   targets.push({
@@ -213,6 +222,7 @@ function buildSelectableTargets(params: {
     const free = fb.model.endsWith(":free");
     targets.push({
       id: fb.model,
+      cloud: fb,
       tier: free ? 2 : 3,
       family: familyOf(fb.model),
       billing: free ? "free" : "payg",
@@ -232,6 +242,28 @@ function buildSelectableTargets(params: {
  * the upstream response + profile pricing): no placeholder zeroes, no fake
  * compliance. Incomplete data -> header omitted.
  */
+/**
+ * Cost estimate for one billed attempt, in USD. Returns null when the data is
+ * incomplete: never a placeholder zero. Shared by the X-Rora-Estimated-Cost-Usd
+ * header and by the Commit 10 dispatch budget, which sums the cost of EVERY
+ * billed `200` attempt, discarded ones included.
+ */
+function estimateCostUsd(
+  finalJson: unknown,
+  pricing?: { input_per_mtok: number; cached_input_per_mtok?: number; output_per_mtok: number },
+): number | null {
+  if (!pricing || !finalJson) return null;
+  const usage = (finalJson as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } } }).usage;
+  const prompt = usage?.prompt_tokens;
+  const completion = usage?.completion_tokens;
+  if (typeof prompt !== "number" || typeof completion !== "number") return null;
+  const cachedRaw = usage?.prompt_tokens_details?.cached_tokens;
+  const cachedTokens = typeof cachedRaw === "number" ? Math.max(0, Math.min(cachedRaw, prompt)) : 0;
+  return ((prompt - cachedTokens) * pricing.input_per_mtok
+    + cachedTokens * (pricing.cached_input_per_mtok ?? pricing.input_per_mtok)
+    + completion * pricing.output_per_mtok) / 1e6;
+}
+
 function emitProfileDiagnostics(
   c: { header: (name: string, value: string) => void },
   selectedProfile: { id: ProfileId; target: SelectableTarget } | null,
@@ -239,22 +271,18 @@ function emitProfileDiagnostics(
   stream: boolean,
   finalJson: unknown | null,
   pricing?: { input_per_mtok: number; cached_input_per_mtok?: number; output_per_mtok: number },
+  extraCostUsd = 0,
 ): void {
   if (!selectedProfile) return;
   c.header("X-Rora-Selected-Profile", headerSafe(selectedProfile.id));
   c.header("X-Rora-Selected-Target", headerSafe(finalModelId));
   c.header("X-Rora-Selected-Family", headerSafe(familyOf(finalModelId)));
-  if (stream || !pricing || !finalJson) return;
-  const usage = (finalJson as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } } }).usage;
-  const prompt = usage?.prompt_tokens;
-  const completion = usage?.completion_tokens;
-  if (typeof prompt !== "number" || typeof completion !== "number") return;
-  const cachedRaw = usage?.prompt_tokens_details?.cached_tokens;
-  const cachedTokens = typeof cachedRaw === "number" ? Math.max(0, Math.min(cachedRaw, prompt)) : 0;
-  const costUsd = ((prompt - cachedTokens) * pricing.input_per_mtok
-    + cachedTokens * (pricing.cached_input_per_mtok ?? pricing.input_per_mtok)
-    + completion * pricing.output_per_mtok) / 1e6;
-  c.header("X-Rora-Estimated-Cost-Usd", costUsd.toFixed(6));
+  if (stream) return;
+  const costUsd = estimateCostUsd(finalJson, pricing);
+  if (costUsd === null) return;
+  // The reported cost is the SUM of every billed attempt, discarded cascade
+  // attempts included: the escalation is never free.
+  c.header("X-Rora-Estimated-Cost-Usd", (costUsd + extraCostUsd).toFixed(6));
 }
 
 import { ToolRegistry, ToolEvents, completionIds } from "./tool-registry";
@@ -278,6 +306,9 @@ export interface AppDeps {
   telemetry?: TelemetryExporter;
   paramTuner?: ParamAutoTuner;
   gpuGuard?: GpuGuard;
+  estimateVram?: (model: string, request: Readonly<Record<string, unknown>>) => VramEstimateInput;
+  /** Commit 10: shared cap on total physical bytes read upstream. Default: none. */
+  maxUpstreamBytes?: number;
   t1Guard?: T1ConcurrencyGuard;
   /** v0.6.1: per-app 429 cooldown. Fresh instance per createApp call — never global. */
   rateLimitCooldown?: RateLimitCooldown;
@@ -319,6 +350,8 @@ export function createApp(deps: AppDeps = {}) {
   const idem = new IdempotencyCache();
   const cache = deps.cache ?? new SemanticCache(256, 600_000, 0.92, false);
   const sessionPins = new SessionPinStore();
+  const stickyRouter = new StickyRouter();
+  const ewmaScorer = new EwmaScorer();
   const telemetry = deps.telemetry ?? new TelemetryExporter();
   const classify = deps.classify ?? classifyL0;
   const liveModelsCache = new Map<string, { at: number; ids: string[] }>();
@@ -437,6 +470,7 @@ export function createApp(deps: AppDeps = {}) {
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
 
   const inventory = new ModelInventory({});
+  const optimizations = inventory.getConfig().optimizations;
   inventory.start();
 
   app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner, routing: { recommendations: () => inventory.recommendations(), apply: (id) => inventory.apply(id), dismiss: (id) => inventory.dismiss(id) } }));
@@ -586,9 +620,10 @@ export function createApp(deps: AppDeps = {}) {
   app.post("/v1/chat/completions", async (c) => {
     const t0 = performance.now();
     const traceId = crypto.randomUUID();
-    const steps: TraceStep[] = ["ingress","privacy","planner","router","cache","executor","verifier","telemetry"].map(name => ({name,detail:"",status:"skipped",ms:0}));
+    const stageNames = ["ingress","privacy","planner","router","cache","executor","verifier","cascade","telemetry"] as const;
+    const steps: TraceStep[] = stageNames.map(name => ({name,detail:"",status:"skipped",ms:0}));
     let active = steps[0]!, since = t0;
-    function stage(name:string) {
+    function stage(name: (typeof stageNames)[number]) {
       const now = performance.now();
       active.ms += now-since;
       active.status = "ok";
@@ -632,6 +667,9 @@ export function createApp(deps: AppDeps = {}) {
     // ---- E4 per-attempt contract enforcement (only when headers are present) ----
     if (e4ContractVersion !== undefined && e4ContractVersion !== "1") {
       return c.json({ error: { message: `unsupported X-Rora-Contract-Version ${e4ContractVersion}; expected 1`, type: "invalid_request_error", code: "contract_version_mismatch" } }, 400);
+    }
+    if (e4MaxCostMicrousd !== undefined && (!/^\d+$/.test(e4MaxCostMicrousd) || !Number.isSafeInteger(Number(e4MaxCostMicrousd)))) {
+      return c.json({error:{code:"invalid_max_cost_microusd"}}, 400);
     }
     if (e4ExpectedGeneration !== undefined) {
       const contract = activeContract();
@@ -730,7 +768,13 @@ export function createApp(deps: AppDeps = {}) {
     }
     inFlight++;
     let released = false;
+    let vramReservationId: string | null = null;
+    const releaseVram = () => {
+      if (vramReservationId !== null) gpuGuard?.release(vramReservationId);
+      vramReservationId = null;
+    };
     const releaseSlot = () => {
+      releaseVram();
       if (released) return;
       released = true;
       inFlight--;
@@ -738,21 +782,7 @@ export function createApp(deps: AppDeps = {}) {
     let streamOwnsSlot = false;
     let t1Lease: T1Lease | null = null;
     try {
-    if (tierResolve.tier === "T1") {
-      t1Lease = t1Guard.tryAcquire();
-      if (!t1Lease) {
-        if (plan.privacy === "local_only") {
-          c.header("Retry-After", "2");
-          c.header("X-Rora-Privacy", "local_only");
-          return c.json({ error: { message: "local_only blocked: local_only_t1_busy", type: "upstream_error", code: "local_only_t1_busy" } }, 503);
-        }
-        // traffico normale: scala a T2, header riflettono il tier reale.
-        tierResolve.tier = "T2";
-        tierResolve.routeReason = `${tierResolve.routeReason} → T1 lease unavailable, scale to T2`;
-      }
-    }
 
-    // Egress guard (difesa in profondità): upstream locale deve essere loopback per local_only.
     if (plan.privacy === "local_only" || body.local_only) {
       const localUpstream = (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim();
       if (localUpstream.toLowerCase() !== "none") {
@@ -768,15 +798,39 @@ export function createApp(deps: AppDeps = {}) {
     // Cloud routing resolution (only when no alias/tier override from router).
     const cloudRes = resolveCloudTarget(body.model);
     let privacyFallbackLocal = false;
-    let isCloudRequest = false;
+    let activeCloudTarget: CloudTarget | undefined;
     let resolvedModel = tierResolve.selectedModel ?? resolveUpstreamModel(body.model, plan.path);
 
     // ---- Profile routing (rora:*): synchronous policy-intersection selector ----
     // Hoisted so effort/sampling gating sees the contract before dispatch.
     let profileContract: ProfileContract | null = null;
     let gatedEffort: EffortGateResult = { effort: effortResolution.effort, adjusted: "none" };
-    let selectedProfile: { id: ProfileId; target: SelectableTarget } | null = null;
+    let selectedProfile: { id: ProfileId; target: DispatchTarget } | null = null;
+    let profileAlternatives: readonly DispatchTarget[] = [];
     const normalizedProfileModel = normalizeProfileRequest(body.model);
+    const gpuOnlyProfile = normalizedProfileModel.profile === "rora:autofrontiergpu";
+    const vaultRequest = VAULT_RE.test(allContent);
+    const privateRequest = plan.privacy !== "passthrough" || body.local_only || vaultRequest || gpuOnlyProfile;
+    const stickyScope = auth.authenticatedAppId
+      ? JSON.stringify(["app", auth.authenticatedAppId])
+      : body.app_id !== undefined || c.req.header("authorization") !== undefined || c.req.header("x-rora-key") !== undefined ? null : "anonymous";
+    const stickyPrivacy = localOnlyRequest || vaultRequest || gpuOnlyProfile ? "local_only" : plan.privacy;
+    const stickyPartition = optimizations.sticky_router && stickyScope !== null
+      ? stickyRouter.partition(stickyPrivacy, normalizedProfileModel.profile ?? body.model ?? "auto", activeContract().generation, stickyScope) : null;
+    const stickyKey = stickyPartition === null ? null : deriveStickyKey({
+      sessionId: c.req.header("x-rora-session-id"),
+      promptCacheKey: typeof rawBody.prompt_cache_key === "string" ? rawBody.prompt_cache_key : null,
+      system: JSON.stringify(body.messages.filter(m => m.role === "system").map(m => m.content)),
+      tools: (body.tools ?? []).map(t => ({ name: String((t.function as { name?: unknown } | undefined)?.name ?? ""), signature: JSON.stringify(t) })),
+      firstUserMessage: extractTextContent(body.messages.find(m => m.role === "user")?.content),
+    }).key;
+    const affinity = stickyPartition && stickyKey ? stickyRouter.get(stickyPartition, stickyKey) : undefined;
+    let profileAffinity = false;
+    const physicalKey = (tier: string, provider: string, model: string) => JSON.stringify([tier, provider, model]);
+    const localEngineName = (deps.ollama ?? ollamaEngine).name;
+    const semanticEngineName = (deps.semanticRouter ?? semanticRouterEngine).name;
+    const targetProvider = (target: DispatchTarget) => target.cloud?.provider ?? (privateRequest || target.billing === "local" || !process.env.SEMANTIC_ROUTER_URL ? localEngineName : semanticEngineName);
+    const targetEngineName = (target: DispatchTarget) => target.cloud ? `cloud:${target.cloud.provider}` : targetProvider(target);
     if (normalizedProfileModel.profile) {
       const profileId = normalizedProfileModel.profile;
       // X-Rora-Exclude-Family: validated at ingress; never invented by the selector.
@@ -796,7 +850,7 @@ export function createApp(deps: AppDeps = {}) {
       gatedEffort = gateEffort(effortResolution.effort, profileContract);
       const profileQuery: SelectionQuery = {
         profile: profileId,
-        privacy: plan.privacy === "local_only" ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
+        privacy: localOnlyRequest || vaultRequest || gpuOnlyProfile ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
         excludeFamily,
         paygExplicitlyAllowed: c.req.header("X-Rora-Allow-Payg") === "true",
         maxCostUsd: e4MaxCostMicrousd !== undefined && Number.isFinite(Number(e4MaxCostMicrousd)) ? Number(e4MaxCostMicrousd) / 1e6 : undefined,
@@ -810,6 +864,9 @@ export function createApp(deps: AppDeps = {}) {
         localModel: resolveUpstreamModel("rora-fast", plan.path),
         principalProvider: (plan.target?.provider ?? "ollama").toLowerCase(),
         gpuState: gpuGuardState,
+      }).map(target => {
+        const remaining = rateCooldown.remainingMs(targetEngineName(target));
+        return { ...target, ...(remaining > 0 ? { cooldown429UntilMs: profileQuery.nowMs + remaining } : {}) };
       });
       const profileOutcome = selectTarget(profileQuery, profileCandidates);
       if (profileOutcome.kind === "cooldown_429") {
@@ -821,26 +878,42 @@ export function createApp(deps: AppDeps = {}) {
         const noRouteCode = profileOutcome.kind === "no_route" ? profileOutcome.code : "no_compatible_target";
         return c.json({ error: { message: noRouteMessage, type: "upstream_error", code: noRouteCode } }, 503);
       }
-      selectedProfile = { id: profileId, target: profileOutcome.target };
-      resolvedModel = profileOutcome.target.id;
+      profileAlternatives = profileOutcome.available;
+      const base = profileOutcome.target;
+      const usable = profileAlternatives.filter(target => target.billing === base.billing && breakers.get(targetEngineName(target))?.peek() !== false);
+      const score = (target: DispatchTarget) => ewmaScorer.score(targetProvider(target), target.id);
+      const remembered = affinity && usable.find(target =>
+        affinity.targetId === physicalKey(`T${target.tier}`, targetProvider(target), target.id)
+        && (!optimizations.ewma_scorer || !score(target).degraded)
+        && stickyRouter.admissible(affinity, { ...target, capabilities: [...target.capabilities] }, profileQuery));
+      const ranked = optimizations.ewma_scorer ? usable.filter(target => target.tier === base.tier).sort((a, b) => {
+        const x = score(a), y = score(b);
+        return Number(x.degraded) - Number(y.degraded)
+          || (x.samples > 0 && y.samples > 0 ? y.successRate - x.successRate || (x.ttftMs && y.ttftMs ? x.ttftMs - y.ttftMs : 0) : 0);
+      }) : [];
+      const winner = remembered || ranked[0] || base;
+      profileAffinity = Boolean(remembered);
+      selectedProfile = { id: profileId, target: winner };
+      activeCloudTarget = winner.cloud;
+      resolvedModel = winner.id;
       // Coherent tier gating: the profile winner drives the tier label so
       // guards (e.g. T1 concurrency) apply exactly as for a direct tier alias.
-      tierResolve = { ...tierResolve, tier: (["T0", "T1", "T2", "T3"] as const)[profileOutcome.target.tier] as TierName, selectedModel: profileOutcome.target.id };
-      if (explain) c.header("X-Rora-Route-Reason", headerSafe(`profile ${profileId} -> ${profileOutcome.target.id}`));
+      tierResolve = { ...tierResolve, tier: (["T0", "T1", "T2", "T3"] as const)[winner.tier] as TierName, selectedModel: winner.id };
+      if (explain) c.header("X-Rora-Route-Reason", headerSafe(`profile ${profileId} -> ${winner.id}`));
     }
     const effectiveEffort = gatedEffort.adjusted === "ignored_client"
       ? (tierResolve.effectiveEffort != null && tierResolve.effectiveEffort !== effortResolution.effort ? tierResolve.effectiveEffort : null)
       : (gatedEffort.effort ?? tierResolve.effectiveEffort ?? null);
     const routeReason = tierResolve.routeReason;
     if (cloudRes.kind !== "none") {
-      if (plan.privacy === "redact" || body.local_only) {
+      if (privateRequest) {
         privacyFallbackLocal = true;
         resolvedModel = resolveUpstreamModel("rora-auto", plan.path);
         c.header("X-Rora-Privacy-Fallback", "local");
       } else if (cloudRes.kind === "missing_key") {
         return c.json({ error: { message: `Cloud provider "${cloudRes.provider}" is not configured (missing API key)`, type: "invalid_request_error", code: "cloud_provider_not_configured" } }, 400);
       } else {
-        isCloudRequest = true;
+        activeCloudTarget = cloudRes.target;
         resolvedModel = cloudRes.target.model;
       }
     }
@@ -865,8 +938,47 @@ export function createApp(deps: AppDeps = {}) {
       }
     }
 
+    // ---- Commit 10: sticky routing (individually disableable: routing.optimizations.sticky_router) ----
+    // Billing class of a target, mapped exactly like buildSelectableTargets:
+    // T1 local, T2 free cloud, T3 payg cloud, T0 local when the provider is local.
+    const billingOfTier = (t: string, provider: string): string =>
+      t === "T1" ? "local" : t === "T2" ? "free" : t === "T3" ? "payg"
+        : (["ollama", "lmstudio", "local", "gpu"].includes(provider.toLowerCase()) ? "local" : "payg");
+    // Admissible class of a target, preferring the profile's own SelectableTarget
+    // when the target IS the profile winner; otherwise the honest tier-derived view.
+    const capList = (caps: ReadonlySet<string> | readonly string[] | undefined): string[] =>
+      caps === undefined ? [] : [...caps];
+    const stickyKlass = (t: string, provider: string, model: string): StickyClass => {
+      const asProfileTarget = profileAlternatives.find(target => target.id === model && `T${target.tier}` === t && targetProvider(target) === provider);
+      return {
+        billing: asProfileTarget?.billing ?? billingOfTier(t, provider),
+        privacy: asProfileTarget?.privacy ?? stickyPrivacy,
+        family: asProfileTarget?.family ?? familyOf(model),
+        capabilities: capList(asProfileTarget?.capabilities),
+        tierFloor: null,
+      };
+    };
     // Exact cache lookup only; privacy bypass precedes cache access.
     const hasTools = (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice !== undefined || body.messages.some((m) => m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0));
+    // ---- Commit 10: cascade request shape, validated BEFORE dispatch ----
+    // A schema outside the bounded local subset is rejected here, never passed
+    // through silently: no eval, no fetch, no remote $ref at validation time.
+    const responseFormat = body.response_format as { type?: unknown; json_schema?: { schema?: unknown } } | undefined;
+    const hasJsonSchemaFormat = responseFormat?.type === "json_schema";
+    const requestedSchema = responseFormat?.json_schema?.schema;
+    const declaredTools = (body.tools ?? []).flatMap((t) => {
+      const fn = t.function as { name?: unknown; parameters?: unknown } | undefined;
+      return t.type === "function" && typeof fn?.name === "string" && fn.name.length > 0
+        ? [{ name: fn.name, parameters: fn.parameters }] : [];
+    });
+    const hasDeclaredTools = (body.tools?.length ?? 0) > 0;
+    const cascadeRequested = !body.stream && optimizations.cascade_on_schema_error && (hasJsonSchemaFormat || hasDeclaredTools);
+    if (cascadeRequested && (declaredTools.length !== (body.tools?.length ?? 0)
+      || new Set(declaredTools.map((t) => t.name)).size !== declaredTools.length
+      || !cascadeSupported({ hasJsonSchema: hasJsonSchemaFormat, schema: requestedSchema, hasTools: hasDeclaredTools, tools: declaredTools }))) {
+      receipts.finish?.("retry");
+      return c.json({ error: { message: "unsupported schema for cascade validation (bounded local subset only)", type: "invalid_request_error", code: "schema_unsupported" } }, 400);
+    }
     const tuningPick = paramTuner.selectVariant(tunerRequestSeq++);
     // Sampling precedence (Commit 5): request > profile > tuner variant, with
     // pre-dispatch gating (locked params, ignores_sampling_when_reasoning).
@@ -877,12 +989,15 @@ export function createApp(deps: AppDeps = {}) {
     const effectiveTopP = samplingStripped ? undefined : samplingGated.top_p ?? tuningPick.variant.params.top_p;
     const effectiveMaxTokens = body.max_tokens === undefined && body.max_completion_tokens === undefined ? tuningPick.variant.params.max_tokens : body.max_tokens;
     const useSemantic =
-      Boolean(process.env.SEMANTIC_ROUTER_URL) && plan.privacy !== "redact" && !body.local_only;
+      Boolean(process.env.SEMANTIC_ROUTER_URL) && !privateRequest && selectedProfile?.target.billing !== "local";
     const engine = useSemantic ? deps.semanticRouter ?? semanticRouterEngine : deps.ollama ?? ollamaEngine;
-    const selectedEngine = isCloudRequest && cloudRes.kind === "ready" ? createCloudEngine(cloudRes.target) : engine;
-    const providerLabel = isCloudRequest && cloudRes.kind === "ready" ? cloudRes.target.provider : selectedEngine.name;
+    const isCloudRequest = activeCloudTarget !== undefined;
+    const selectedEngine = activeCloudTarget ? createCloudEngine(activeCloudTarget) : engine;
+    const providerLabel = activeCloudTarget?.provider ?? selectedEngine.name;
+    const sameRouteAffinity = !selectedProfile && affinity?.targetId === physicalKey(tierResolve.tier, providerLabel, resolvedModel)
+      && breakers.get(selectedEngine.name)?.state !== "open" && rateCooldown.remainingMs(selectedEngine.name) === 0;
+    c.header("X-Rora-Sticky-Hit", profileAffinity || sameRouteAffinity ? "1" : "0");
     const generation = { model: resolvedModel, reasoning: body.reasoning, reasoning_effort: body.reasoning_effort, temperature: effectiveTemp, top_p: effectiveTopP, max_tokens: effectiveMaxTokens, max_completion_tokens: body.max_completion_tokens, tools: body.tools, tool_choice: body.tool_choice, parallel_tool_calls: body.parallel_tool_calls, response_format: body.response_format, stream_options: body.stream_options, stop: body.stop, seed: body.seed, presence_penalty: body.presence_penalty, frequency_penalty: body.frequency_penalty };
-    const privateRequest = plan.privacy !== "passthrough" || body.local_only || VAULT_RE.test(prompt);
     // Inject tier routing headers
     // v0.6.2 Task 2 (Caso B): on every local_only outcome the wire is marked
     // T1 local + explicit privacy — never T2/T3 "free" labels — while routing
@@ -898,9 +1013,10 @@ export function createApp(deps: AppDeps = {}) {
       c.header("X-Rora-Effort", effectiveEffort ?? "");
     }
     const eligible = !privateRequest && !hasTools && !body.stream && lastUser && !localOnlyRequest;
+    const cacheNamespace = cascadeRequested ? ":validated-cascade:v1" : "";
     cacheStatus = privateRequest ? "BYPASS_PRIVACY" : eligible ? "MISS" : "BYPASS";
     if (eligible) stage("cache");
-    const cacheKey = eligible ? canonicalCacheKey({
+    const cacheKey = eligible ? cacheNamespace + canonicalCacheKey({
       effectiveProvider: providerLabel, effectiveModel: resolvedModel, effectiveEffort: effectiveEffort ?? undefined, privacyMode: plan.privacy
     }, { ...generation, messages:body.messages, app_id:body.app_id, user:body.user, sessionId }) : null;
     const id = c.req.header("idempotency-key");
@@ -915,6 +1031,7 @@ export function createApp(deps: AppDeps = {}) {
         return c.json(explain ? {...hit,rora_plan:plan} : hit);
       }
     }
+
 
     const requestPlaceholders: Record<string, string> = {};
     let placeholderSeq = 0;
@@ -955,7 +1072,7 @@ export function createApp(deps: AppDeps = {}) {
 
 
     // Slow path: dynamic MCP tool filtering via bifrost (graceful fallback to []).
-    if (plan.path === "slow") {
+    if (plan.path === "slow" && !privateRequest) {
       const bifrost = deps.bifrost ?? (process.env.BIFROST_URL ? new BifrostAdapter() : undefined);
       if (bifrost) {
         const tools = await bifrost.filterTools(prompt, 5).catch(() => [] as unknown[]);
@@ -963,145 +1080,113 @@ export function createApp(deps: AppDeps = {}) {
       }
     }
 
-    // Route all SSE through the bounded relay; retain the legacy JSON path.
-    // @deprecated v0.6.1: legacy non-stream JSON dispatch (single upstream, no
-    // pre-TTFT protection). STILL REACHABLE by design — audit found live
-    // callers: every non-stream request from clients created without injected
-    // guards (deps.gpuGuard/t1Guard/preTtftTimeoutMs undefined), which covers
-    // the v0.5 JSON contract and tests such as tests/tool-registry.test.ts,
-    // tests/rc0-cache.test.ts, tests/admin-api.test.ts and
-    // tests/v03-cloud-models.test.ts. Do NOT remove before the unified
-    // dispatch covers the non-stream path (planned v0.7).
-    if (!body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && !t1Lease && !privateRequest) {
-    const breaker = getBreaker(selectedEngine.name);
-    const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-    const upstreamReq = { ...generation, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
+    // Preserve legacy wire payload and operator-ordered fallbacks without a second dispatch path.
+    const legacyJson = !body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && tierResolve.tier !== "T1" && !privateRequest;
     stage("executor");
-    if (!breaker.allow()) {
-      abort.dispose();
-      receipts.finish?.("retry");
-      const fbRes = await tryCloudFailover();
-      if (fbRes) return fbRes;
-      return c.json({ error: { message: `circuit open for ${selectedEngine.name}`, type: "upstream_error", code: "circuit_open" } }, 503);
+    const first = {
+      tier: tierResolve.tier, engine: selectedEngine, model: resolvedModel, provider: providerLabel,
+      billing: selectedProfile?.target.billing ?? (isCloudRequest ? null : useSemantic ? null : "local" as const),
+      capabilities: capList(selectedProfile?.target.capabilities),
+      cascadeOnly: false,
+    };
+    const attempts = [first];
+    if (cascadeRequested && !receipts.tracked && first.billing === "local") {
+      for (const target of profileAlternatives) {
+        if (target.billing !== "local" || target.tier !== 1 || first.tier !== "T0" || target.id === first.model) continue;
+        attempts.push({ tier: "T1", engine, model: target.id, provider: engine.name, billing: target.billing,
+          capabilities: capList(target.capabilities), cascadeOnly: true });
+      }
     }
-    async function tryCloudFailover(): Promise<Response | null> {
-      if (receipts.tracked || isCloudRequest || body.stream || process.env.RORA_CLOUD_FALLBACK !== "true" || plan.privacy === "redact" || body.local_only || c.req.raw.signal.aborted) return null;
-      for (const fb of getCloudFallbacks().slice(0, 2)) {
-        let fbBreaker = getBreaker(`cloud:${fb.provider}`);
-        if (!fbBreaker.allow()) continue;
-        const fbAbort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
-        try {
-          const fbCompletion = await createCloudEngine(fb).chat({ ...upstreamReq, model: fb.model }, fbAbort.signal);
-          fbBreaker.recordSuccess();
-          c.header("X-Rora-Failover", `${fb.provider}/${fb.model}`);
-          if (!privateRequest) cacheStatus = "BYPASS";
-          if (explain) {
-            c.header("X-Rora-Model", fb.model);
-            c.header("X-Rora-Provider", fb.provider);
-          }
-          // local_only never falls back to cloud; guard anyway so a future
-          // fail-open change cannot leak provider metadata for local_only.
-          if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.provider": fb.provider, "rora.failover": fb.provider, "http.status_code": 200 }, performance.now() - t0);
-
-          registry.publish(completionIds(fbCompletion), fb.model, body.messages);
-          const fbOut = finalizeClientJson(fbCompletion as unknown as Record<string, unknown>);
-          if (selectedProfile) {
-            c.header("X-Rora-Selected-Profile", headerSafe(selectedProfile.id));
-            c.header("X-Rora-Selected-Target", headerSafe(fb.model));
-            c.header("X-Rora-Selected-Family", headerSafe(familyOf(fb.model)));
-          }
-          return c.json(explain ? { ...fbOut, rora_plan: plan } : fbOut);
-        } catch (fbErr) {
-          if (isFailoverEligibleError(fbErr)) fbBreaker.recordFailure();
-          continue;
-        } finally {
-          fbAbort.dispose();
+    if (!privateRequest && !receipts.tracked && !isCloudRequest && !selectedProfile && process.env.RORA_CLOUD_FALLBACK === "true") {
+      const targets = getCloudFallbacks();
+      const addFallback = (target: (typeof targets)[number], tier: TierName) =>
+        attempts.push({ tier, engine: createCloudEngine(target), model: target.model, provider: target.provider, billing: null, capabilities: [], cascadeOnly: false });
+      if (legacyJson) {
+        for (const target of targets.slice(0, 2)) addFallback(target, target.model.endsWith(":free") ? "T2" : "T3");
+      } else if (first.tier !== "T0") {
+        for (const tier of ["T2", "T3"] as const) {
+          if (tier <= first.tier) continue;
+          const target = targets.find(x => x.model.endsWith(":free") === (tier === "T2"));
+          if (target) addFallback(target, tier);
         }
       }
-      return null;
     }
-    try {
-      const completion = await selectedEngine.chat(upstreamReq, abort.signal);
-      abort.dispose();
-      breaker.recordSuccess();
-      // local_only: bypass shared telemetry (buffer + optional OTLP egress).
-      if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
-      // Verifier + cascade recovery on the slow path when a fallback engine is configured.
-      const verifyMode = plan.verifier.mode;
-      const fallback = deps.fallbackEngine;
-      let final = completion;
-      stage("verifier");
-      if (!hasTools && !completionIds(completion).length && !body.stream && verifyMode === "deterministic" && fallback) {
-        const cascade = await executeWithCascade(
-          async () => completion.choices?.[0]?.message?.content ?? "",
-          async (reason) => {
-            const retry = await fallback.chat(upstreamReq, abort.signal);
-            return retry.choices?.[0]?.message?.content ?? "";
-          },
-          (content) => verifyResponse(content, verifyMode),
-        );
-        final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
+    const hedgeTarget = first.tier === "T2" && first.billing === "free" && selectedProfile && optimizations.allow_duplicate && optimizations.hedge_after_ms > 0
+      ? profileAlternatives.find(target => target.tier === 2 && target.billing === "free" && target.cloud &&
+        (target.id !== first.model || targetProvider(target) !== first.provider))
+      : undefined;
+    const hedgeDecision = hedgeEligible({
+      hedgeAfterMs: optimizations.hedge_after_ms, stream: !!body.stream,
+      billing: [first.billing ?? "", hedgeTarget?.billing ?? ""], distinctTargets: !!hedgeTarget,
+      privacy: plan.privacy, localOnly: localOnlyRequest, sensitive: privateRequest,
+      sideEffects: hasTools || receipts.tracked || hasJsonSchemaFormat || plan.mcp_tools.allowed_tools.length > 0,
+      attemptsRemaining: 1,
+    });
+    const secondary: typeof first | undefined = hedgeDecision.eligible && hedgeTarget?.cloud ? {
+      tier: "T2", engine: createCloudEngine(hedgeTarget.cloud), model: hedgeTarget.id,
+      provider: targetProvider(hedgeTarget), billing: hedgeTarget.billing,
+      capabilities: capList(hedgeTarget.capabilities), cascadeOnly: false,
+    } : undefined;
+    // Mechanism allowances are additive, not multiplicative; all legs share the deadline.
+    const budget = new DispatchBudget({
+      deadlineAtMs: t0 + (deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms),
+      maxPhysicalAttempts: attempts.filter(target => !target.cascadeOnly).length
+        + (cascadeRequested ? Math.min(1, optimizations.cascade_max_attempts) : 0)
+        + Number(!!deps.fallbackEngine) + Number(!!secondary),
+      maxCostUsd: plan.kill_switch.max_cost_usd,
+      maxUpstreamBytes: deps.maxUpstreamBytes ?? 16 * 1024 * 1024,
+    });
+    const exhausted = new AbortController();
+    const chargeBytes = (n: number) => {
+      budget.addBytes(n);
+      if (budget.bytesRead() > (deps.maxUpstreamBytes ?? 16 * 1024 * 1024)) {
+        exhausted.abort(new Error("dispatch_budget:bytes_cap"));
+        throw exhausted.signal.reason;
       }
-      // Non-stream reasoning separation (Commit 5): same target/model contract
-      // as the SSE translated mode; never touches tool_calls or json_schema.
-      final = needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort }) ? separateNonStreamReasoning(final) : final;
-      const ids = completionIds(final);
-      registry.publish(ids, resolvedModel, body.messages);
-      receipts.finish?.("resolved");
-      if (ids.length) {
-        if (!privateRequest) cacheStatus = "BYPASS";
-      } else {
-        if (cacheKey) cache.set(cacheKey, final);
-        if (idemKey) idem.set(idemKey, final);
+    };
+    const attemptBudgetMs = (): number => Math.min(deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms, budget.remainingMs());
+    // A semantic failure must not open paths outside the original policy.
+    let cascadeFromIndex = -1;
+    let cascadeAttempts = 0;
+    let cascadeReason: string | null = null;
+    let cascadeDiscardedCostUsd = 0;
+    const cascadeExhausted = () => {
+      receipts.finish?.("ambiguous");
+      c.header("X-Rora-Cascade-Escalated", cascadeAttempts > 0 ? "1" : "0");
+      c.header("X-Rora-Cascade-Reason", cascadeReason ?? "schema_invalid");
+      return c.json({ error: { message: "no valid completion within cascade policy", type: "invalid_response_error", code: "cascade_exhausted" } }, 502);
+    };
+    const admissibleEscalation = (candidate: typeof first, current: typeof first) =>
+      candidate.tier > current.tier && candidate.billing !== null && candidate.billing === current.billing
+      && [...current.capabilities, ...(hasJsonSchemaFormat ? ["json_schema"] : []), ...(hasDeclaredTools ? ["tools"] : [])]
+        .every((cap) => candidate.capabilities.includes(cap));
+    for (let ai = 0; ai < attempts.length; ai++) {
+      const attempt = attempts[ai]!;
+      if (cascadeFromIndex >= 0 ? !admissibleEscalation(attempt, attempts[cascadeFromIndex]!) : attempt.cascadeOnly) continue;
+      const hasTransportFallback = attempts.slice(ai + 1).some(next => !next.cascadeOnly);
+      const attemptId = targetIdentity(attempt.engine.name, attempt.provider, attempt.model);
+      const denial = budget.check(attemptId);
+      if (denial === "target_reused") continue;
+      if (denial !== null) {
+        if (cascadeFromIndex >= 0) return cascadeExhausted();
+        if (hasTransportFallback) continue;
+        receipts.finish?.("retry");
+        c.header("X-Rora-Budget", denial);
+        return c.json({
+          error: { message: `dispatch budget exhausted: ${denial}`, type: "upstream_error", code: denial === "deadline_exceeded" ? "upstream_timeout" : "budget_exhausted" },
+        }, (denial === "deadline_exceeded" ? 504 : 503) as ContentfulStatusCode);
       }
-      if (!isCloudRequest) paramTuner.recordOutcome(tuningPick.role, { verifierPassed: true, latencyMs: Math.round(performance.now() - t0) }, tuningPick.variant.variantId);
-      if (explain) {
-        c.header("X-Rora-Path", plan.path);
-        c.header("X-Rora-Privacy", plan.privacy);
-        c.header("X-Rora-Target", `${plan.target.provider}/${plan.target.model}/${plan.target.harness}`);
-        c.header("X-Rora-Model", resolvedModel);
-        c.header("X-Rora-Provider", providerLabel);
-        c.header("X-Rora-Variant", tuningPick.variant.variantId);
-      }
-      const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
-      emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, selectedProfile ? inventory.getProfiles().profiles.find((p) => p.id === selectedProfile.id)?.pricing : undefined);
-      return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
-    } catch (e) {
-      const aborted = abort.signal.aborted;
-      receipts.finish?.(!aborted && e instanceof Error && e.message === "upstream 503" ? "retry" : "ambiguous");
-      abort.dispose();
-      if (!c.req.raw.signal.aborted && isFailoverEligibleError(e)) breaker.recordFailure();
-      const fbRes = await tryCloudFailover();
-      if (fbRes) return fbRes;
-      const msg = String(e);
-      const upstreamMatch = msg.match(/upstream (\d{3})/);
-      const status = aborted || msg.includes("timed out") ? 504 : upstreamMatch ? Number(upstreamMatch[1]) : 502;
-      const code = status === 504 ? "upstream_timeout" : upstreamMatch ? "upstream_error" : "upstream_unavailable";
-      return c.json({ error: { message: msg, type: "upstream_error", code } }, status as ContentfulStatusCode);
-    }
-    }
-    stage("executor");
-    const first = { tier: tierResolve.tier, engine: selectedEngine, model: resolvedModel, provider: providerLabel };
-    const attempts = [first];
-    if (!privateRequest && !receipts.tracked && !isCloudRequest && process.env.RORA_CLOUD_FALLBACK === "true" && first.tier !== "T0") {
-      const targets = getCloudFallbacks();
-      for (const tier of ["T2", "T3"] as const) {
-        if (tier <= first.tier) continue;
-        const target = targets.find(x => x.model.endsWith(":free") === (tier === "T2"));
-        if (target) attempts.push({ tier, engine: createCloudEngine(target), model: target.model, provider: target.provider });
-      }
-    }
-    for (const attempt of attempts) {
       const { tier, engine, model: resolvedModel, provider: providerLabel } = attempt;
       const breaker = getBreaker(engine.name);
       if (c.req.raw.signal.aborted) {
         return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
       }
-      // Routing already reserved T1. Never carry that slot into a fallback.
-      if (!breaker.allow()) {
-        t1Lease?.release();
-        t1Lease = null;
-        if (attempt !== attempts[attempts.length - 1]) continue;
+      if (e4ExpectedGeneration !== undefined && e4ExpectedGeneration !== activeContract().generation) {
+        receipts.finish?.("retry");
+        return c.json({error:{code:"generation_conflict"}},409);
+      }
+      if (!breaker.peek()) {
+        if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
         receipts.finish?.("retry");
         return c.json({ error: { message: `circuit open for ${engine.name}`, type: "upstream_error", code: "circuit_open" } }, 503 as ContentfulStatusCode);
       }
@@ -1112,12 +1197,18 @@ export function createApp(deps: AppDeps = {}) {
       // Retry-After" posts consecutive 429/408 to one app and expects a fetch
       // per request) must keep observing the real upstream status.
       const cooldownRemainingMs = rateCooldown.remainingMs(engine.name);
-      if (cooldownRemainingMs > 0 && attempt !== attempts[attempts.length - 1]) {
-        t1Lease?.release();
-        t1Lease = null;
-        continue;
+      if (cooldownRemainingMs > 0 && (cascadeFromIndex >= 0 || hasTransportFallback)) continue;
+      if (tier === "T1") {
+        t1Lease = t1Guard.tryAcquire();
+        if (!t1Lease) {
+          if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+          c.header("Retry-After", "2");
+          const code = localOnlyRequest || gpuOnlyProfile ? "local_only_t1_busy" : "t1_busy";
+          receipts.finish?.("retry");
+          return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
+        }
       }
-      const abort = createRequestAbortSignal(c.req.raw.signal, deps.upstreamTimeoutMs ?? plan.kill_switch.max_wall_time_ms);
+      const abort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
       let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let transferred = false;
@@ -1125,21 +1216,80 @@ export function createApp(deps: AppDeps = {}) {
       let preTtftExpired = false;
       try {
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
-        const upstreamReq = { ...payload, model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
+        const upstreamReq = { ...(legacyJson ? generation : payload), model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
         if (explain) {
           c.header("X-Rora-Tier", localOnlyRequest ? "T1" : tier);
           c.header("X-Rora-Effort", appliedEffort);
         }
         abort.signal.throwIfAborted();
-        if (body.stream) {
+        if (tier === "T1" && optimizations.vram_guard && deps.estimateVram) {
+          const estimate = gpuGuard.estimateRequestBytes(deps.estimateVram(resolvedModel, body));
+          if (estimate !== "unknown") {
+            const reservation = `chat-${traceId}`;
+            const result = gpuGuard.reserve(reservation, estimate);
+            if (result.ok === false) {
+              if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+              receipts.finish?.("retry");
+              return c.json({ error: { message: "insufficient local VRAM", type: "upstream_error", code: "local_vram_insufficient" } }, 503);
+            }
+            if (result.ok === true) vramReservationId = reservation;
+          }
+        }
+        if (!breaker.allow()) throw new Error("circuit_open");
+        const dispatchDenied = budget.spendAttempt(attemptId);
+        if (dispatchDenied !== null) throw new Error(`dispatch_budget:${dispatchDenied}`);
+        if (cascadeFromIndex >= 0) cascadeAttempts++;
+        const legStates = new Map<HedgeLeg, { reader?: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>; upstream: AbortController; cancelled?: boolean }>();
+        let hedgeLaunched = false;
+        const failedLegs = new Set<HedgeLeg>();
+        const dispatchSseLeg = async (target: typeof first, leg: HedgeLeg, racing: boolean): Promise<() => Response> => {
+          const { tier, engine, model: resolvedModel, provider: providerLabel } = target;
+          const breaker = getBreaker(engine.name);
+          if (leg === "hedge") {
+            if (c.req.raw.signal.aborted) throw new Error("client_abort");
+            const denial = budget.check(targetIdentity(engine.name, providerLabel, resolvedModel));
+            if (denial !== null) throw new Error(`hedge_not_admissible:${denial}`);
+            if (rateCooldown.remainingMs(engine.name) > 0) throw new Error("hedge_not_admissible:cooldown");
+            if (!breaker.allow()) throw new Error("hedge_not_admissible:circuit_open");
+          }
+          const upstream = new AbortController();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cleanup = () => {
+            clearTimeout(timer);
+            upstream.abort();
+            void legStates.get(leg)?.reader?.cancel().catch(() => {});
+          };
+          try {
+          const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
+          const upstreamReq = { ...(legacyJson ? generation : payload), model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
+          if (explain) { c.header("X-Rora-Tier", localOnlyRequest ? "T1" : tier); c.header("X-Rora-Effort", appliedEffort); }
+          abort.signal.throwIfAborted();
+          if (leg === "hedge") {
+            const dispatchDenied = budget.spendAttempt(targetIdentity(engine.name, providerLabel, resolvedModel));
+            if (dispatchDenied !== null) throw new Error(`dispatch_budget:${dispatchDenied}`);
+            hedgeLaunched = true;
+          }
           timer = setTimeout(() => {
             preTtftExpired = true;
             upstream.abort();
           }, deps.preTtftTimeoutMs ?? 15000);
           timer.unref?.();
           const signal = AbortSignal.any([abort.signal, upstream.signal]);
+          legStates.set(leg, { upstream });
+          const sentAt = performance.now();
           const up = await engine.chatStream(upstreamReq, signal);
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+          const transport = reader;
+          reader = {
+            async read() {
+              const result = await transport.read();
+              if (!result.done) chargeBytes(result.value.byteLength);
+              return result;
+            },
+            cancel: (reason?: unknown) => transport.cancel(reason),
+            releaseLock: () => transport.releaseLock(),
+            closed: transport.closed,
+          } as typeof reader;
           // SSE dual-mode (Commit 5): the mode is chosen by the target/model
           // contract, never by a client-supplied custom header. Translated mode
           // (chunk-safe, 64 KiB pre-TTFT bound) when the winning model is a
@@ -1148,20 +1298,29 @@ export function createApp(deps: AppDeps = {}) {
           if (needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort })) {
             reader = createNormalizingReader(reader, { maxBufferBytes: deps.maxPreTtftBytes ?? 65536 }) as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           }
-          pending = reader;
+          const legState = legStates.get(leg)!;
+          legState.reader = reader;
+          if (legState.cancelled) void reader.cancel().catch(() => {});
           // Legacy pass-through commits headers immediately and buffers zero bytes.
           // Guarded dispatch must validate a bounded prefix before it can fail over.
           // v0.6.1 (G9): multi-attempt chains never pass through — the bounded
           // pre-TTFT prefix is what makes cloud-only failover observable before
           // the first token. Single-attempt legacy clients keep immediate headers.
-          const passThrough = !deps.gpuGuard && !deps.t1Guard && !t1Lease &&
+          const passThrough = !racing && !optimizations.ewma_scorer && !optimizations.sticky_router && !deps.gpuGuard && !deps.t1Guard && !t1Lease &&
             deps.preTtftTimeoutMs === undefined && deps.maxPreTtftBytes === undefined &&
             attempts.length <= 1 &&
             (!privateRequest || !isCloudRequest);
-          const prefix = passThrough ? [] : await readSsePrefix(reader, signal, deps.maxPreTtftBytes);
+          let usefulAt: number | undefined;
+          const prefix = passThrough ? [] : await readSsePrefix(reader, signal, deps.maxPreTtftBytes,
+            racing || optimizations.ewma_scorer || optimizations.sticky_router, () => { usefulAt = performance.now(); });
           clearTimeout(timer);
           signal.throwIfAborted();
+        const commit = () => {
+        signal.throwIfAborted();
         breaker.recordSuccess();
+        if (optimizations.ewma_scorer && usefulAt !== undefined) {
+          ewmaScorer.record({target: providerLabel, version: resolvedModel, success:true, ttftMs:usefulAt - sentAt});
+        }
         const streamHeaders: Record<string, string> = { "content-type": "text/event-stream", "cache-control": "no-store" };
         if (privacyFallbackLocal) streamHeaders["X-Rora-Privacy-Fallback"] = "local";
         if (localOnlyRequest) {
@@ -1187,6 +1346,7 @@ export function createApp(deps: AppDeps = {}) {
         }
         const lease = t1Lease;
         let index = 0, closed = false;
+
         const events = new ToolEvents();
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let idle: ReturnType<typeof setTimeout> | undefined;
@@ -1244,9 +1404,12 @@ export function createApp(deps: AppDeps = {}) {
                 registry.publish(events.finish(), resolvedModel, body.messages);
                 receipts.finish?.("resolved");
                 rec.stream_complete_ms = performance.now() - t0;
+
+                if (stickyPartition && stickyKey) stickyRouter.set(stickyPartition, stickyKey, physicalKey(tier, providerLabel, resolvedModel), stickyKlass(tier, providerLabel, resolvedModel));
                 finish();
                 ctrl.close();
               } else {
+
                 events.feed(chunk.value);
                 ctrl.enqueue(chunk.value);
               }
@@ -1269,27 +1432,127 @@ export function createApp(deps: AppDeps = {}) {
         streamOwnsSlot = true;
         t1Lease = null;
         return response;
-      }
+        };
+        return commit;
+          } catch (e) {
+            failedLegs.add(leg);
+            cleanup();
+            throw e;
+          }
+        };
+        if (body.stream) {
+          if (hedgeDecision.eligible && secondary && ai === 0) {
+            let extraSlot = false;
+            const commit = await raceSseHedge({
+              delayMs: hedgeDecision.afterMs,
+              signal: AbortSignal.any([abort.signal, exhausted.signal]),
+              start: (leg) => {
+                if (leg === "hedge") {
+                  if (inFlight >= maxInFlight || (e4ExpectedGeneration !== undefined && activeContract().generation !== e4ExpectedGeneration)) return null;
+                  extraSlot = true;
+                  inFlight++;
+                }
+                return dispatchSseLeg(leg === "primary" ? first : secondary, leg, true);
+              },
+              cancel: (leg) => {
+                const state = legStates.get(leg);
+                if (state && !failedLegs.has(leg)) {
+                  const target = leg === "primary" ? first : secondary;
+                  getBreaker(target.engine.name).cancelProbe();
+                  if (optimizations.ewma_scorer) ewmaScorer.record({target:target.provider,version:target.model,censored:true});
+                }
+                if (state) { state.upstream.abort(); if (state.reader) void state.reader.cancel().catch(() => {}); else state.cancelled = true; }
+              },
+              onFailure: (leg, error) => {
+                if (!legStates.has(leg)) return;
+                const target = leg === "primary" ? first : secondary;
+                const name = target.engine.name;
+                const status = Number(String(error).match(/upstream (\d{3})/)?.[1]);
+                if (status === 429) rateCooldown.record429(name, (error as {retryAfter?:string}).retryAfter);
+                if (!status || status >= 500) getBreaker(name).recordFailure();
+                else getBreaker(name).cancelProbe();
+                if (optimizations.ewma_scorer) ewmaScorer.record({target:target.provider,version:target.model,success:false});
+              },
+            }).finally(() => { if (extraSlot) inFlight--; });
+            const response = commit();
+            response.headers.set("X-Rora-Hedged", hedgeLaunched ? "1" : "0");
+            return response;
+          }
+          const commit = await dispatchSseLeg(attempt, "primary", false);
+          const response = commit();
+          response.headers.set("X-Rora-Hedged", "0");
+          return response;
+        }
       const completion = await engine.chat(upstreamReq, abort.signal);
+      abort.signal.throwIfAborted();
+      chargeBytes(Buffer.byteLength(JSON.stringify(completion)));
+      const pricing = profileContract?.pricing;
+      const attemptCostUsd = estimateCostUsd(completion, pricing);
+      if (attemptCostUsd !== null) budget.addCost(attemptCostUsd);
       breaker.recordSuccess();
       // local_only: bypass shared telemetry (buffer + optional OTLP egress).
       if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
-      const fallback = privateRequest || attempt !== first ? undefined : deps.fallbackEngine;
+      const fallback = privateRequest || cascadeRequested || attempt !== first || selectedProfile ||
+          e4ContractVersion !== undefined || e4ExpectedGeneration !== undefined || e4MaxCostMicrousd !== undefined || e4OpId !== undefined
+          ? undefined : deps.fallbackEngine;
       let final = completion;
       stage("verifier");
       if (!hasTools && !completionIds(completion).length && !body.stream && verifyMode === "deterministic" && fallback) {
         const cascade = await executeWithCascade(
           async () => completion.choices?.[0]?.message?.content ?? "",
-          async (reason) => {
+          async () => {
+            abort.signal.throwIfAborted();
+            if (fallback.name === engine.name) throw new Error("dispatch_budget:target_reused");
+            const denial = budget.spendAttempt(targetIdentity(fallback.name, fallback.name, resolvedModel));
+            if (denial !== null) throw new Error(`dispatch_budget:${denial}`);
             const retry = await fallback.chat(upstreamReq, abort.signal);
+            abort.signal.throwIfAborted();
+            chargeBytes(Buffer.byteLength(JSON.stringify(retry)));
+            const retryCost = estimateCostUsd(retry, pricing);
+            if (retryCost !== null) budget.addCost(retryCost);
             return retry.choices?.[0]?.message?.content ?? "";
           },
           (content) => verifyResponse(content, verifyMode),
         );
         final = { ...completion, choices: [{ index: 0, message: { role: "assistant", content: cascade }, finish_reason: "stop" }] };
       }
+      // ---- Commit 10: deterministic schema/tool cascade ----
+      // Only for `stream: false` with json_schema or tools, only on a `200` that
+      // is semantically invalid, and only when an admissible higher-tier target
+      // remains in the same billing class with the same constraints. When none
+      // remains this returns an explicit error: a `200` is NEVER returned
+      // invalid, and a schema the local subset cannot check is refused earlier,
+      // before any dispatch.
+      if (cascadeRequested) {
+        const cascadeDecision = decideCascade({
+          enabled: true,
+          stream: false,
+          hasJsonSchema: hasJsonSchemaFormat,
+          hasTools: declaredTools.length > 0,
+          status: 200,
+          response: final,
+          schema: requestedSchema,
+          tools: declaredTools,
+          attemptsUsed: 1 + cascadeAttempts,
+          maxAttempts: 1 + Math.max(0, optimizations.cascade_max_attempts),
+        });
+        if (cascadeDecision.errors.length > 0) {
+          cascadeReason = cascadeDecision.reason ?? "schema_invalid";
+          if (optimizations.ewma_scorer) ewmaScorer.record({ target: providerLabel, version: resolvedModel, success: false });
+          if (attemptCostUsd !== null) cascadeDiscardedCostUsd += attemptCostUsd;
+          if (!cascadeDecision.cascade) return cascadeExhausted();
+          cascadeFromIndex = ai;
+          c.header("X-Rora-Cascade-Reason", cascadeReason);
+          stage("cascade");
+          continue;
+        }
+      }
+      if (!cascadeRequested && needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort })) {
+        final = separateNonStreamReasoning(final);
+      }
+      if (attempt !== first && providerLabel !== first.provider) c.header("X-Rora-Failover", `${providerLabel}/${resolvedModel}`);
       const ids = completionIds(final);
       registry.publish(ids, resolvedModel, body.messages);
       receipts.finish?.("resolved");
@@ -1317,8 +1580,11 @@ export function createApp(deps: AppDeps = {}) {
         c.header("X-Rora-Provider", providerLabel);
         c.header("X-Rora-Variant", tuningPick.variant.variantId);
       }
+      if (optimizations.ewma_scorer) ewmaScorer.record({ target: providerLabel, version: resolvedModel, success: true });
+      if (stickyPartition && stickyKey) stickyRouter.set(stickyPartition, stickyKey, physicalKey(tier, providerLabel, resolvedModel), stickyKlass(tier, providerLabel, resolvedModel));
+      c.header("X-Rora-Cascade-Escalated", cascadeAttempts > 0 ? "1" : "0");
       const outFinal = finalizeClientJson(final as unknown as Record<string, unknown>);
-      emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, selectedProfile ? inventory.getProfiles().profiles.find((p) => p.id === selectedProfile.id)?.pricing : undefined);
+      emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, pricing, cascadeDiscardedCostUsd);
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
       } catch (e) {
         upstream.abort();
@@ -1326,13 +1592,21 @@ export function createApp(deps: AppDeps = {}) {
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
-        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        if (!clientAbort && exhausted.signal.aborted) {
+          breaker.cancelProbe();
+          receipts.finish?.("ambiguous");
+          return c.json({ error: { code: "bytes_cap", message: "Shared upstream byte limit exceeded" } }, 503);
+        }
+        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : (!body.stream && isFailoverEligibleError(e)) || preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
         // v0.6.1: record the in-memory 429 cooldown before any continue/return,
         // reading the Retry-After header preserved by the adapter. 429 stays
         // excluded from circuit-breaker failures (Blocco 6A contract below).
         if (status === 429) rateCooldown.record429(engine.name, (e as { retryAfter?: string | null }).retryAfter);
         if (!clientAbort && retry && (!status || status >= 500)) breaker.recordFailure();
-        if (!clientAbort && retry && attempt !== attempts[attempts.length - 1]) continue;
+        else breaker.cancelProbe();
+        if (optimizations.ewma_scorer && !clientAbort && retry) ewmaScorer.record({ target: providerLabel, version: resolvedModel, success: false });
+        if (!clientAbort && (cascadeFromIndex >= 0 || (retry && hasTransportFallback))) continue;
+        receipts.finish?.(!clientAbort && status === 503 ? "retry" : "ambiguous");
         if (clientAbort) return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
         // Blocco 6A: v0.5-compatible upstream error mapping on the single unified dispatch.
         let finalStatus: number; let code: string;
@@ -1351,11 +1625,13 @@ export function createApp(deps: AppDeps = {}) {
         clearTimeout(timer);
         if (!transferred) {
           abort.dispose();
+          releaseVram();
           t1Lease?.release();
           t1Lease = null;
         }
       }
     }
+    if (cascadeFromIndex >= 0) return cascadeExhausted();
     return c.json({error:{message:"No upstream"}}, 503);
     } finally {
       t1Lease?.release();

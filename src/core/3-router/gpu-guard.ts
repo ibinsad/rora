@@ -60,7 +60,27 @@ export interface GpuGuardConfig {
   ttlMs?: number;
   /** Clock monotono iniettabile (default = () => performance.now()). */
   nowFn?: () => number;
+  /** Absolute cap for a single atomic reservation, in bytes (default: GPU total). */
+  reserveLimitBytes?: number;
 }
+
+/** Request-side VRAM estimate input; all quantities are declared units. */
+export interface VramEstimateInput {
+  /** Weights size in MiB (1 MiB = 1 048 576 bytes) when NOT already resident. */
+  weightsMb?: number | null;
+  /** Incremental KV tokens for this request. */
+  kvIncrementalTokens?: number | null;
+  /** KV bytes per token (bytes). */
+  kvBytesPerToken?: number | null;
+  /** KV quantization factor applied ONCE (e.g. 0.5 for q8). */
+  kvQuantFactor?: number | null;
+  /** Non-resident LoRA size in MiB. */
+  loraNonResidentMb?: number | null;
+  /** Activation workspace in bytes. */
+  workspaceBytes?: number | null;
+}
+
+export type VramEstimate = number | "unknown";
 
 const DEFAULT_WHITELIST = ["lm studio", "lms", "llama-server", "ollama", "ollama_llama_server"];
 const NA = /^\[(N\/A|Not Supported)\]$/i;
@@ -87,10 +107,12 @@ export class GpuGuard {
     intervalMs: number;
     cmdTimeoutMs: number;
     ttlMs: number;
+    reserveLimitBytes: number | null;
   };
   private readonly nowFn: () => number;
   private readonly runner: GpuRunner;
   private readonly snap: GpuSnapshotCore;
+  private readonly reservations = new Map<string, number>();
   private busyStreak = 0;
   private idleStreak = 0;
   private latchedUnknown = false;
@@ -113,6 +135,7 @@ export class GpuGuard {
       intervalMs,
       cmdTimeoutMs: config.cmdTimeoutMs ?? 1500,
       ttlMs,
+      reserveLimitBytes: config.reserveLimitBytes ?? null,
     };
     this.nowFn = config.nowFn ?? (() => performance.now());
     this.runner = runner;
@@ -250,6 +273,53 @@ export class GpuGuard {
       }
     }
     s.localAllowed = s.state === "IDLE";
+  }
+
+  /** Outstanding reserved bytes across all live reservations. */
+  outstandingReservationBytes(): number {
+    let total = 0;
+    for (const bytes of this.reservations.values()) total += bytes;
+    return total;
+  }
+
+  /**
+   * Atomic dispatch-time reservation. Compares the request estimate against
+   * 0.85 * max(0, freeBytes - outstanding reservations) and the absolute GPU
+   * limit. Returns "unknown" when the snapshot has no free-VRAM data (never
+   * blocks on a missing optional estimate).
+   */
+  reserve(id: string, bytes: VramEstimate): { ok: true } | { ok: false; reason: "vram_insufficient" | "gpu_limit" | "duplicate" } | { ok: "unknown" } {
+    if (this.reservations.has(id)) return { ok: false, reason: "duplicate" };
+    const snap = this.getSnapshot();
+    if (snap.isStale || snap.effectiveState !== "IDLE") return { ok: false, reason: "gpu_limit" };
+    if (bytes === "unknown") return { ok: "unknown" };
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return { ok: false, reason: "gpu_limit" };
+    const freeMb = snap.vramFreeMb;
+    if (freeMb == null) return { ok: "unknown" };
+    const freeBytes = freeMb * 1_048_576;
+    const effective = Math.max(0, freeBytes - this.outstandingReservationBytes());
+    const limit = this.cfg.reserveLimitBytes ?? (snap.vramTotalMb != null ? snap.vramTotalMb * 1_048_576 : Number.POSITIVE_INFINITY);
+    if (!Number.isFinite(freeBytes) || bytes + this.outstandingReservationBytes() > limit) return { ok: false, reason: "gpu_limit" };
+    if (bytes > 0.85 * effective) return { ok: false, reason: "vram_insufficient" };
+    this.reservations.set(id, bytes);
+    return { ok: true };
+  }
+
+  release(id: string): void { this.reservations.delete(id); }
+
+  /** Deterministic request-side VRAM estimate in bytes, or "unknown". */
+  estimateRequestBytes(input: VramEstimateInput): VramEstimate {
+    const parts: number[] = [];
+    if (input.weightsMb != null) parts.push(input.weightsMb * 1_048_576);
+    else return "unknown";
+    if (input.kvIncrementalTokens != null && input.kvBytesPerToken != null) {
+      const factor = input.kvQuantFactor ?? 1;
+      parts.push(input.kvIncrementalTokens * input.kvBytesPerToken * factor);
+    }
+    if (input.loraNonResidentMb != null) parts.push(input.loraNonResidentMb * 1_048_576);
+    if (input.workspaceBytes != null) parts.push(input.workspaceBytes);
+    if (Object.values(input).some(n => n != null && (!Number.isFinite(n) || n < 0))) return NaN;
+    return Math.ceil(parts.reduce((a, b) => a + b, 0));
   }
 }
 
