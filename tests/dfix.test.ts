@@ -98,3 +98,50 @@ test("dashboard: bootstrap login deletes file without USERNAME or USER", () => i
     await server.close();
   }
 }));
+
+test("ACL: cold Bun child creates, verifies and deletes without USERNAME or USER", () => isolated(async dir => {
+  const env: Record<string, string> = {};
+  for (const key of ["SystemRoot", "WINDIR", "SystemDrive", "PATH", "TEMP", "TMP"]) {
+    const value = process.env[key];
+    if (value) env[key] = value;
+  }
+  const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", `
+    import { existsSync, statSync } from "node:fs";
+    import { createSecretFile, verifyWindowsAcl, removeSecretFile } from "./src/utils/secret-file-acl";
+    if (process.env.USERNAME !== undefined || process.env.USER !== undefined) throw Error("unexpected identity");
+    const { path } = createSecretFile(${JSON.stringify(dir)}, "cold", "synthetic");
+    try {
+      if (process.platform === "win32" ? !verifyWindowsAcl(path) : (statSync(path).mode & 0o777) !== 0o600)
+        throw Error("incorrect permissions");
+    } finally {
+      removeSecretFile(path);
+    }
+    if (existsSync(path)) throw Error("cleanup failed");
+    console.log("verified");
+  `], { cwd: join(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe" });
+  expect(child.stderr.toString()).not.toContain("EPERM");
+  expect(child.exitCode).toBe(0);
+  expect(child.stdout.toString().trim()).toBe("verified");
+  expect(existsSync(join(dir, "cold"))).toBe(false);
+}));
+
+test("ACL: UNKNOWN and malformed principals fail before creation or ACL lookup", () => isolated(async dir => {
+  const path = join(dir, "probe");
+  for (const bad of ["UNKNOWN", "unknown", "HOST\\UNKNOWN", "", "  ", "UNKNOWN\\user", "a\\b\\c",
+    "\\user", "host\\", "a:b", "a;b", "a,b", "a=b", "a/b", "a\nb", "a?", "a*", 'a"']) {
+    const options = { env: { USERNAME: bad, USER: bad }, resolveIdentity: () => bad, whoami: () => bad };
+    expect(() => verifyWindowsAcl(path, { env: {}, resolveIdentity: () => bad })).toThrow("identity");
+    expect(() => createSecretFile(dir, "probe", "synthetic", options)).toThrow("identity");
+    expect(existsSync(path)).toBe(false);
+    expect(() => verifyWindowsAcl(path, options)).toThrow("identity");
+  }
+}));
+
+test("ACL: reject cross-domain and partial account matches before grant", () => isolated(async dir => {
+  for (const USERNAME of ["OTHER\\alice", "alice", "ice"]) {
+    const whoami = () => USERNAME === "alice" ? "HOST\\alice2" : "HOST\\alice";
+    const options = { env: { USERNAME }, resolveIdentity: () => "UNKNOWN", whoami };
+    expect(() => createSecretFile(dir, "probe", "synthetic", options)).toThrow("identity mismatch");
+    expect(existsSync(join(dir, "probe"))).toBe(false);
+  }
+}));
