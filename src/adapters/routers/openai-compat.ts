@@ -40,7 +40,7 @@ export interface ChatCompletion {
 }
 
 export type ChatEngine = ExecutionEngine & {
-  chat(req: ChatRequest, signal?: AbortSignal): Promise<ChatCompletion>;
+  chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void): Promise<ChatCompletion>;
   chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response>;
 };
 
@@ -106,15 +106,43 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
         return { step_id: step.id, ok: false, error: String(e) };
       }
     },
-    async chat(req: ChatRequest, signal?: AbortSignal): Promise<ChatCompletion> {
+    async chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void): Promise<ChatCompletion> {
       const r = await post(req, false, signal);
-      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
-      return (await r.json()) as ChatCompletion;
+      if (!r.ok) {
+        void r.body?.cancel().catch(() => {});
+        throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
+      }
+      return readCompletion(r, charge);
     },
     async chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response> {
       const r = await post(req, true, signal);
-      if (!r.ok) throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
+      if (!r.ok) {
+        void r.body?.cancel().catch(() => {});
+        throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
+      }
       return r;
     },
   };
+}
+
+/** Charge physical response chunks before decoding (including insignificant JSON whitespace). */
+export async function readCompletion(response: Response, charge?: (bytes: number) => void): Promise<ChatCompletion> {
+  if (!charge) return response.json() as Promise<ChatCompletion>;
+  if (!response.body) throw new Error("missing upstream body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      charge(chunk.value.byteLength);
+      parts.push(decoder.decode(chunk.value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return JSON.parse(parts.join(""));
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
 }

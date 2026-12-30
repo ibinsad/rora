@@ -39,6 +39,7 @@ export type LocalOnlyBlockReason =
   | "local_only_gpu_busy"
   | "local_only_gpu_stale"
   | "local_only_gpu_unknown"
+  | "local_vram_insufficient"
   | "local_only_t1_busy";
 
 export interface TierRouteResult {
@@ -84,6 +85,7 @@ export function resolveTierSynchronous(
   opts: TierResolveOpts,
   gpuStale?: boolean,
   t1Saturated?: boolean,
+  vramInsufficient = false,
 ): TierRouteResult {
   let tier: TierName;
   let modelId: string | null = null;
@@ -160,6 +162,11 @@ export function resolveTierSynchronous(
         retryAfterSec: 5,
       };
     }
+    if (vramInsufficient) {
+      return { tier: "T1", selectedModel: null, effectiveEffort: null,
+        routeReason: "local_only: insufficient VRAM", privacyGuard: "blocked_gpu_busy",
+        blockReason: "local_vram_insufficient", retryAfterSec: 2 };
+    }
     if (t1Saturated === true) {
       return {
         tier: "T1",
@@ -197,7 +204,7 @@ export function resolveTierSynchronous(
     // high/xhigh e non è path slow: la richiesta di qualità è un pin su T0.
     // T1 richiede comunque GPU effettiva IDLE e !t1Saturated.
     const pinnedPrincipal = plan.reasoning_effort === "high" || plan.reasoning_effort === "xhigh" || plan.reasoning_effort === "max" || plan.path === "slow";
-    if (gpuState === "IDLE" && !gpuStale && !t1Saturated && !pinnedPrincipal) {
+    if (gpuState === "IDLE" && !gpuStale && !vramInsufficient && !t1Saturated && !pinnedPrincipal) {
       effectiveEffort = tierEffortDefaults["T1"];
       routeReason = "T0 auto downgrade → T1 local_gpu (GPU IDLE, no explicit high effort)";
       return { tier: "T1", selectedModel: null, effectiveEffort, routeReason, privacyGuard };
@@ -210,7 +217,7 @@ export function resolveTierSynchronous(
   if (tier === "T1") {
     // FIX CORTO CIRCUITO BLOCCO 3: T1 solo con stato effettivo IDLE
     // (NON BUSY, NON UNKNOWN, NON stale) e guard non saturo.
-    if (gpuState === "IDLE" && !gpuStale && !t1Saturated) {
+    if (gpuState === "IDLE" && !gpuStale && !vramInsufficient && !t1Saturated) {
       effectiveEffort = normalizeEffort(plan.reasoning_effort, tier, opts.explicitEffort);
       routeReason = `T1 local_gpu: LM Studio loaded, GPU ${gpuState}`;
       return { tier: "T1", selectedModel: null, effectiveEffort, routeReason, privacyGuard };

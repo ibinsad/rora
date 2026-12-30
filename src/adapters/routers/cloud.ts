@@ -1,6 +1,7 @@
 import {
   buildChatCompletionsUrl,
   sanitizeBearerToken,
+  readCompletion,
   type createOpenAiCompatEngine,
 } from "./openai-compat";
 
@@ -109,9 +110,8 @@ function buildCloudPayload(req: ChatReq, model: string, stream: boolean): Record
 }
 
 async function cleanUpstreamErr(provider: CloudProviderId, res: Response): Promise<Error> {
-  const txt = await res.text().catch(() => "");
-  const oneLine = txt.replace(/\s+/g, " ").trim().slice(0, 200);
-  return Object.assign(new Error(`cloud ${provider} upstream ${res.status}: ${oneLine}`), { retryAfter: res.headers.get("Retry-After") });
+  void res.body?.cancel().catch(() => {});
+  return Object.assign(new Error(`cloud ${provider} upstream ${res.status}`), { retryAfter: res.headers.get("Retry-After") });
 }
 
 export function createCloudEngine(target: CloudTarget): CloudEngine {
@@ -124,10 +124,10 @@ export function createCloudEngine(target: CloudTarget): CloudEngine {
 
   return {
     name: `cloud:${target.provider}`,
-    async chat(req: ChatReq, signal?: AbortSignal) {
+    async chat(req: ChatReq, signal?: AbortSignal, charge?: (bytes: number) => void) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, false)), signal });
       if (!res.ok) throw await cleanUpstreamErr(target.provider, res);
-      return res.json();
+      return readCompletion(res, charge);
     },
     async chatStream(req: ChatReq, signal?: AbortSignal) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, true)), signal });

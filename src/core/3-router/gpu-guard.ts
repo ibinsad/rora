@@ -290,6 +290,13 @@ export class GpuGuard {
    */
   reserve(id: string, bytes: VramEstimate): { ok: true } | { ok: false; reason: "vram_insufficient" | "gpu_limit" | "duplicate" } | { ok: "unknown" } {
     if (this.reservations.has(id)) return { ok: false, reason: "duplicate" };
+    const result = this.checkCapacity(bytes);
+    if (result.ok === true && bytes !== "unknown") this.reservations.set(id, bytes);
+    return result;
+  }
+
+  /** Synchronous selector probe. Dispatch must check again via reserve. */
+  checkCapacity(bytes: VramEstimate): { ok: true } | { ok: false; reason: "vram_insufficient" | "gpu_limit" } | { ok: "unknown" } {
     const snap = this.getSnapshot();
     if (snap.isStale || snap.effectiveState !== "IDLE") return { ok: false, reason: "gpu_limit" };
     if (bytes === "unknown") return { ok: "unknown" };
@@ -301,7 +308,6 @@ export class GpuGuard {
     const limit = this.cfg.reserveLimitBytes ?? (snap.vramTotalMb != null ? snap.vramTotalMb * 1_048_576 : Number.POSITIVE_INFINITY);
     if (!Number.isFinite(freeBytes) || bytes + this.outstandingReservationBytes() > limit) return { ok: false, reason: "gpu_limit" };
     if (bytes > 0.85 * effective) return { ok: false, reason: "vram_insufficient" };
-    this.reservations.set(id, bytes);
     return { ok: true };
   }
 

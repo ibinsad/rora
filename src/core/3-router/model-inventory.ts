@@ -41,6 +41,14 @@ export const routingConfigSchema = z.object({
   }),
   ranking: z.record(z.string(), z.array(rankingEntrySchema)),
   rescan: z.object({ interval_hours: z.number().positive().default(6), max_recommendations: z.number().int().positive().default(50) }),
+  // Exact model IDs. All *_mb values are MiB, never decimal megabytes.
+  vram_models: z.record(z.string().min(1), z.object({
+    weights_nonresident_mb: z.number().finite().nonnegative(),
+    kv_bytes_per_token: z.number().finite().nonnegative().optional(),
+    kv_quant_factor: z.number().finite().positive().optional(),
+    lora_nonresident_mb: z.number().finite().nonnegative().optional(),
+    workspace_bytes: z.number().int().nonnegative().optional(),
+  })).optional(),
   optimizations: z.object({
     sticky_router: z.boolean().default(false),
     ewma_scorer: z.boolean().default(false),

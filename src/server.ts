@@ -470,7 +470,10 @@ export function createApp(deps: AppDeps = {}) {
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
 
   const inventory = new ModelInventory({});
-  const optimizations = inventory.getConfig().optimizations;
+  const routing = inventory.getConfig();
+  const optimizations = routing.optimizations;
+  const e4Headers = ["x-rora-contract-version", "x-rora-expected-generation", "x-rora-op-id",
+    "x-rora-max-cost-microusd", "x-rora-exclude-family", "x-rora-allow-payg"] as const;
   inventory.start();
 
   app.route("/admin", createAdminRoutes({ director, store, breakerStates: () => [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state })), snapshotsDir: deps.snapshotsDir, telemetry, paramTuner, routing: { recommendations: () => inventory.recommendations(), apply: (id) => inventory.apply(id), dismiss: (id) => inventory.dismiss(id) } }));
@@ -638,6 +641,7 @@ export function createApp(deps: AppDeps = {}) {
     const e4ExpectedGeneration = c.req.header("X-Rora-Expected-Generation");
     const e4MaxCostMicrousd = c.req.header("X-Rora-Max-Cost-Microusd");
     const e4OpId = c.req.header("X-Rora-Op-Id");
+    const hasContract = e4Headers.some(h => c.req.header(h) !== undefined);
     let e4OpRegistered = false;
     const handle = async ():Promise<Response> => {
     const rawBody = await c.req.json();
@@ -682,10 +686,8 @@ export function createApp(deps: AppDeps = {}) {
         return c.json({ error: { message: "invalid X-Rora-Op-Id; expected ^[A-Za-z0-9._-]{1,128}$", type: "invalid_request_error", code: "invalid_op_id" } }, 400);
       }
       const e4Fingerprint = createHash("sha256").update(JSON.stringify({
-        model: body.model ?? null,
-        messages: body.messages,
-        stream: body.stream ?? false,
-        max_cost_microusd: e4MaxCostMicrousd ?? null,
+        rawBody, app: auth.authenticatedAppId,
+        policy: e4Headers.map(h => c.req.header(h) ?? null),
       })).digest("hex");
       const begun = opRegistry.begin(e4OpId, e4Fingerprint);
       if (!begun.ok) {
@@ -723,6 +725,27 @@ export function createApp(deps: AppDeps = {}) {
     const gpuGuardState: GpuState = gpuSnap.effectiveState ?? gpuSnap.state;
     const gpuStale = gpuSnap.isStale === true;
     const t1Saturated = t1Guard.isSaturated();
+    const binding = routing.tiers.local_gpu.binding;
+    const gpuModel = binding !== "auto" && (!binding.provider || binding.provider === (deps.ollama ?? ollamaEngine).name)
+      ? binding.model : resolveUpstreamModel("rora-fast", plan.path);
+    const estimateFor = (model: string) => {
+      if (!optimizations.vram_guard) return "unknown";
+      if (deps.estimateVram) return gpuGuard.estimateRequestBytes(deps.estimateVram(model, body));
+      const spec = routing.vram_models?.[model];
+      if (!spec || !Object.hasOwn(routing.vram_models!, model)) return "unknown";
+      // Conservative UTF-8 prompt bound; no tokenizer or GPU I/O on the hot path.
+      return gpuGuard.estimateRequestBytes({ weightsMb: spec.weights_nonresident_mb,
+        kvIncrementalTokens: Buffer.byteLength(JSON.stringify(body)) + (body.max_completion_tokens ?? body.max_tokens ?? Number(process.env.RORA_LLM_MAX_TOKENS ?? 2048)),
+        kvBytesPerToken: spec.kv_bytes_per_token, kvQuantFactor: spec.kv_quant_factor,
+        loraNonResidentMb: spec.lora_nonresident_mb, workspaceBytes: spec.workspace_bytes });
+    };
+    const insufficient = (model: string) => {
+      const bytes = estimateFor(model);
+      return bytes !== "unknown" && gpuGuardState === "IDLE" && !gpuStale && gpuGuard.checkCapacity(bytes).ok === false;
+    };
+    const normalizedProfileModel = normalizeProfileRequest(body.model);
+    const localCandidate = normalizedProfileModel.profile ? gpuModel : resolveUpstreamModel(body.model, plan.path);
+    const vramBlocked = insufficient(localCandidate);
     let tierResolve = resolveTierSynchronous(
       body.model,
       { path: plan.path ?? "fast", privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy), reasoning_effort: body.reasoning_effort ?? undefined },
@@ -735,6 +758,7 @@ export function createApp(deps: AppDeps = {}) {
       },
       gpuStale,
       t1Saturated,
+      vramBlocked,
     );
     // v0.6.2 Task 2: a local_only request (body flag or classifier) must never be
     // labeled T2/T3 on the wire. Execution stays on the local tier and headers
@@ -809,6 +833,9 @@ export function createApp(deps: AppDeps = {}) {
     let profileAlternatives: readonly DispatchTarget[] = [];
     const normalizedProfileModel = normalizeProfileRequest(body.model);
     const gpuOnlyProfile = normalizedProfileModel.profile === "rora:autofrontiergpu";
+    if (vramBlocked && (gpuOnlyProfile || (!normalizedProfileModel.profile && cloudRes.kind === "none"))) {
+      return c.json({ error: { code: "local_vram_insufficient", message: "insufficient local VRAM" } }, 503);
+    }
     const vaultRequest = VAULT_RE.test(allContent);
     const privateRequest = plan.privacy !== "passthrough" || body.local_only || vaultRequest || gpuOnlyProfile;
     const stickyScope = auth.authenticatedAppId
@@ -861,10 +888,10 @@ export function createApp(deps: AppDeps = {}) {
       };
       const profileCandidates = buildSelectableTargets({
         principalModel: resolveUpstreamModel("rora-auto", plan.path),
-        localModel: resolveUpstreamModel("rora-fast", plan.path),
+        localModel: gpuModel,
         principalProvider: (plan.target?.provider ?? "ollama").toLowerCase(),
-        gpuState: gpuGuardState,
-      }).map(target => {
+        gpuState: gpuStale ? "UNKNOWN" : gpuGuardState,
+      }).filter(target => !(vramBlocked && target.billing === "local" && target.id === gpuModel)).map(target => {
         const remaining = rateCooldown.remainingMs(targetEngineName(target));
         return { ...target, ...(remaining > 0 ? { cooldown429UntilMs: profileQuery.nowMs + remaining } : {}) };
       });
@@ -918,6 +945,15 @@ export function createApp(deps: AppDeps = {}) {
       }
     }
 
+    if (!selectedProfile && hasContract) {
+      const excluded = c.req.header("X-Rora-Exclude-Family");
+      const family = excluded === undefined ? null : canonicalExcludeFamily(excluded);
+      if (family && !family.ok) return c.json({ error: { code: "invalid_exclude_family" } }, 400);
+      // Unclassified cloud and semantic targets cannot prove price or family.
+      if (family?.value === familyOf(resolvedModel) || activeCloudTarget || (!privateRequest && process.env.SEMANTIC_ROUTER_URL)) {
+        return c.json({ error: { code: "no_compatible_target", message: "legacy target cannot satisfy contract" } }, 503);
+      }
+    }
     const receipts = registry.reserve(body.messages, resolvedModel);
     if (receipts.error) {
       traceError = active.detail = receipts.error;
@@ -1097,7 +1133,7 @@ export function createApp(deps: AppDeps = {}) {
           capabilities: capList(target.capabilities), cascadeOnly: true });
       }
     }
-    if (!privateRequest && !receipts.tracked && !isCloudRequest && !selectedProfile && process.env.RORA_CLOUD_FALLBACK === "true") {
+    if (!hasContract && !privateRequest && !receipts.tracked && !isCloudRequest && !selectedProfile && process.env.RORA_CLOUD_FALLBACK === "true") {
       const targets = getCloudFallbacks();
       const addFallback = (target: (typeof targets)[number], tier: TierName) =>
         attempts.push({ tier, engine: createCloudEngine(target), model: target.model, provider: target.provider, billing: null, capabilities: [], cascadeOnly: false });
@@ -1154,6 +1190,7 @@ export function createApp(deps: AppDeps = {}) {
       receipts.finish?.("ambiguous");
       c.header("X-Rora-Cascade-Escalated", cascadeAttempts > 0 ? "1" : "0");
       c.header("X-Rora-Cascade-Reason", cascadeReason ?? "schema_invalid");
+      if (cascadeDiscardedCostUsd > 0) c.header("X-Rora-Estimated-Cost-Usd", cascadeDiscardedCostUsd.toFixed(6));
       return c.json({ error: { message: "no valid completion within cascade policy", type: "invalid_response_error", code: "cascade_exhausted" } }, 502);
     };
     const admissibleEscalation = (candidate: typeof first, current: typeof first) =>
@@ -1222,8 +1259,8 @@ export function createApp(deps: AppDeps = {}) {
           c.header("X-Rora-Effort", appliedEffort);
         }
         abort.signal.throwIfAborted();
-        if (tier === "T1" && optimizations.vram_guard && deps.estimateVram) {
-          const estimate = gpuGuard.estimateRequestBytes(deps.estimateVram(resolvedModel, body));
+        if (tier === "T1" && optimizations.vram_guard) {
+          const estimate = estimateFor(resolvedModel);
           if (estimate !== "unknown") {
             const reservation = `chat-${traceId}`;
             const result = gpuGuard.reserve(reservation, estimate);
@@ -1483,9 +1520,15 @@ export function createApp(deps: AppDeps = {}) {
           response.headers.set("X-Rora-Hedged", "0");
           return response;
         }
-      const completion = await engine.chat(upstreamReq, abort.signal);
-      abort.signal.throwIfAborted();
-      chargeBytes(Buffer.byteLength(JSON.stringify(completion)));
+      const meteredChat = async (target: ChatEngine) => {
+        let metered = false;
+        const result = await target.chat(upstreamReq, abort.signal, n => { metered = true; chargeBytes(n); });
+        abort.signal.throwIfAborted();
+        // In-process engines may return objects without a transport reader.
+        if (!metered) chargeBytes(Buffer.byteLength(JSON.stringify(result)));
+        return result;
+      };
+      const completion = await meteredChat(engine);
       const pricing = profileContract?.pricing;
       const attemptCostUsd = estimateCostUsd(completion, pricing);
       if (attemptCostUsd !== null) budget.addCost(attemptCostUsd);
@@ -1494,8 +1537,7 @@ export function createApp(deps: AppDeps = {}) {
       if (!localOnlyRequest) recordSpan("post_v1_chat_completions", { "rora.path": plan.path, "rora.privacy": plan.privacy, "rora.cache": cacheStatus, "rora.provider": providerLabel, "http.status_code": 200 }, performance.now() - t0);
       // Verifier + cascade recovery on the slow path when a fallback engine is configured.
       const verifyMode = plan.verifier.mode;
-      const fallback = privateRequest || cascadeRequested || attempt !== first || selectedProfile ||
-          e4ContractVersion !== undefined || e4ExpectedGeneration !== undefined || e4MaxCostMicrousd !== undefined || e4OpId !== undefined
+      const fallback = privateRequest || cascadeRequested || attempt !== first || selectedProfile || hasContract
           ? undefined : deps.fallbackEngine;
       let final = completion;
       stage("verifier");
@@ -1507,9 +1549,7 @@ export function createApp(deps: AppDeps = {}) {
             if (fallback.name === engine.name) throw new Error("dispatch_budget:target_reused");
             const denial = budget.spendAttempt(targetIdentity(fallback.name, fallback.name, resolvedModel));
             if (denial !== null) throw new Error(`dispatch_budget:${denial}`);
-            const retry = await fallback.chat(upstreamReq, abort.signal);
-            abort.signal.throwIfAborted();
-            chargeBytes(Buffer.byteLength(JSON.stringify(retry)));
+            const retry = await meteredChat(fallback);
             const retryCost = estimateCostUsd(retry, pricing);
             if (retryCost !== null) budget.addCost(retryCost);
             return retry.choices?.[0]?.message?.content ?? "";
@@ -1666,6 +1706,9 @@ export function createApp(deps: AppDeps = {}) {
   });
 
   app.post("/v1/responses", async (c) => {
+    if (e4Headers.some(h => c.req.header(h) !== undefined)) {
+      return c.json({ error: { code: "contract_not_supported", message: "Use /v1/chat/completions for E4" } }, 400);
+    }
     const t0 = performance.now();
     let body: z.infer<typeof ResponsesRequestSchema>;
     try {
@@ -1714,14 +1757,16 @@ export function createApp(deps: AppDeps = {}) {
     const apiKey = c.req.header("x-api-key");
     if (auth) headers.authorization = auth;
     else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key"]) {
+    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
       const v = c.req.header(h);
-      if (v) headers[h] = v;
+      if (v !== undefined) headers[h] = v;
     }
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
     const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
     const roraHeaders: Record<string, string> = {};
-    for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after"]) {
+    for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after",
+      "x-rora-selected-profile", "x-rora-selected-target", "x-rora-selected-family", "x-rora-estimated-cost-usd",
+      "x-rora-sticky-hit", "x-rora-hedged", "x-rora-cascade-escalated"]) {
       const v = up.headers.get(h);
       if (v) roraHeaders[h] = v;
     }
@@ -1731,7 +1776,7 @@ export function createApp(deps: AppDeps = {}) {
       let message = "upstream_error";
       try {
         const err = (await up.json()) as { error?: { message?: string; code?: string } };
-        if (err?.error?.code === "server_overloaded") return c.json({ type: "error", error: err.error }, 503);
+        if (err?.error?.code) return c.json({ type: "error", error: err.error }, up.status as ContentfulStatusCode, roraHeaders);
         if (err?.error?.message) message = err.error.message;
       } catch { /* keep default */ }
       return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode, roraHeaders);
@@ -1849,6 +1894,9 @@ export function createApp(deps: AppDeps = {}) {
   // --- Real LLM execution with dynamic model switching ---
 
   app.post("/v1/execute", async (c) => {
+    if (e4Headers.some(h => c.req.header(h) !== undefined)) {
+      return c.json({ error: { code: "contract_not_supported", message: "Use /v1/chat/completions for E4" } }, 400);
+    }
     const t0 = performance.now();
     let body: PlanRequest;
     try {
