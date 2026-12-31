@@ -11,6 +11,7 @@
  *  - On restart/generation drift the preflight result is invalidated, so a
  *    stale client cannot spend against a re-created gateway.
  */
+import type { OpStatus } from "../core/0-gateway/op-registry";
 import { assertLiteralLoopbackUrl } from "../core/3-router/lora-scanner";
 import type {
   GatewayChatRequest,
@@ -19,7 +20,8 @@ import type {
   PreflightResult,
 } from "./types";
 
-export const RUNNER_CONTRACT_VERSION = "1";
+const WIRE_CONTRACT_VERSION = 1;
+export const RUNNER_CONTRACT_VERSION = `${WIRE_CONTRACT_VERSION}` as const;
 
 export class GatewayPreflightRequiredError extends Error {}
 export class GatewayContractMismatchError extends Error {}
@@ -71,6 +73,7 @@ export class HttpGatewayClient implements GatewayClient {
 
   /** Read-only pre-check: contract version + active generation. */
   async preflight(): Promise<PreflightResult> {
+    this.preflightResult = null;
     const res = await this.request("/v1/contract", { method: "GET" });
     if (res.status >= 300 && res.status < 400) {
       throw new GatewayHttpError(`preflight refused redirect (${res.status})`, res.status);
@@ -79,15 +82,15 @@ export class HttpGatewayClient implements GatewayClient {
       throw new GatewayHttpError(`preflight failed (${res.status})`, res.status);
     }
     const body = (await res.json()) as { version?: unknown; generation?: unknown };
-    if (typeof body.version !== "string" || typeof body.generation !== "string") {
-      throw new GatewayHttpError("preflight response missing version/generation", res.status);
+    if (typeof body?.version !== "number" || typeof body.generation !== "string" || !body.generation.trim()) {
+      throw new GatewayHttpError("preflight response missing or invalid version/generation", res.status);
     }
-    if (body.version !== RUNNER_CONTRACT_VERSION) {
+    if (body.version !== WIRE_CONTRACT_VERSION) {
       throw new GatewayContractMismatchError(
         `gateway contract version ${body.version} != expected ${RUNNER_CONTRACT_VERSION}`
       );
     }
-    this.preflightResult = { version: body.version, generation: body.generation };
+    this.preflightResult = { version: RUNNER_CONTRACT_VERSION, generation: body.generation };
     return this.preflightResult;
   }
 
@@ -105,7 +108,7 @@ export class HttpGatewayClient implements GatewayClient {
       "X-Rora-Op-Id": req.opId,
       "X-Rora-Contract-Version": RUNNER_CONTRACT_VERSION,
       "X-Rora-Expected-Generation": pre.generation,
-      "X-Rora-Max-Microusd": String(req.maxMicrousd),
+      "X-Rora-Max-Cost-Microusd": String(req.maxMicrousd),
     };
     if (req.excludeFamily) headers["X-Rora-Exclude-Family"] = req.excludeFamily;
 
@@ -144,12 +147,14 @@ export class HttpGatewayClient implements GatewayClient {
   }
 
   /** Op status for post-crash recovery; null when unknown or expired. */
-  async getOp(opId: string): Promise<{ opId: string; state: string } | null> {
+  async getOp(opId: string): Promise<{ opId: string; state: OpStatus } | null> {
     const res = await this.request(`/v1/ops/${encodeURIComponent(opId)}`, { method: "GET" });
     if (res.status === 404) return null;
     if (!res.ok) throw new GatewayHttpError(`getOp failed (${res.status})`, res.status);
-    const body = (await res.json()) as { opId?: unknown; state?: unknown };
-    if (typeof body.opId !== "string" || typeof body.state !== "string") return null;
-    return { opId: body.opId, state: body.state };
+    const body = (await res.json()) as { opId?: unknown; status?: unknown };
+    if (body?.opId !== opId) return null;
+    const { status } = body;
+    if (status !== "in_flight" && status !== "done" && status !== "failed") return null;
+    return { opId, state: status };
   }
 }

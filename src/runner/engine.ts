@@ -8,8 +8,8 @@
  *
  * Guarantees:
  *  - Every billable call is preceded by an intent record + an upper-bound
- *    reservation (`spent + reserved <= cap`) and followed by exactly one
- *    reconciliation keyed on the opId.
+ *    reservation (`spent + reserved <= cap`). Reconcile once per opId only
+ *    when the cost is known; otherwise retain the reservation.
  *  - A spend whose outcome is uncertain (transport failure, gateway restart,
  *    expired op TTL) never retries automatically: it ends BLOCKED.
  *  - A lease heartbeat runs on an unref'd timer; losing the lease (stale
@@ -60,8 +60,7 @@ export interface EngineOptions {
 type SpendOutcome =
   | { kind: "ok"; content: string; microusd: number }
   | { kind: "budget" }
-  | { kind: "uncertain"; opId: string; reason: string }
-  | { kind: "error"; reason: string };
+  | { kind: "uncertain"; opId: string; reason: string };
 
 function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(parts.map((p) => JSON.stringify(p) ?? "null").join("|")).digest("hex");
@@ -195,9 +194,9 @@ export class JobEngine {
       } catch {
         observed = null;
       }
-      if (observed && observed.state === "completed") {
-        this.store.reconcileBudget(this.contract.jobId, this.token, opId, 0);
-        return { kind: "error", reason: `op ${opId} completed but the reply was lost` };
+      if (observed?.opId === opId && observed.state === "done") {
+        // A receipt confirms completion, not the charge. Keep the reservation.
+        return { kind: "uncertain", opId, reason: `op ${opId} completed but the reply was lost` };
       }
       return { kind: "uncertain", opId, reason: err instanceof Error ? err.message : String(err) };
     } finally {
@@ -249,7 +248,6 @@ export class JobEngine {
     if (planSpend.kind === "uncertain") {
       return this.terminal("BLOCKED", `uncertain_outcome: ${planSpend.reason}`, { uncertainOpId: planSpend.opId });
     }
-    if (planSpend.kind === "error") return this.terminal("BLOCKED", planSpend.reason);
 
     let plan: Planning;
     try {
@@ -330,7 +328,6 @@ export class JobEngine {
       if (review.kind === "uncertain") {
         return this.terminal("BLOCKED", `uncertain_outcome: ${review.reason}`, { uncertainOpId: review.opId });
       }
-      if (review.kind === "error") return this.terminal("BLOCKED", review.reason);
 
       let verdict: string;
       let family: string;

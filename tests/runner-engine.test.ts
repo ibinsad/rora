@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ollamaEngine } from "../src/adapters/routers/ollama";
+import { GpuGuard } from "../src/core/3-router/gpu-guard";
+import { createApp } from "../src/server";
 import { PersistentJobContractSchema } from "../src/runner/contract";
 import { JobEngine } from "../src/runner/engine";
 import {
@@ -31,7 +34,7 @@ function contract(overrides: Record<string, unknown> = {}) {
     jobId: "job-1",
     gatewayBaseUrl: "http://127.0.0.1:4000",
     workspaceMode: "explicit_dir",
-    workspacePath: "/root/ws",
+    workspacePath: root, // Keep terminal audit bundles inside the disposable fixture.
     billing: "included",
     billingConsent: true,
     roles: { planner: "p", executor: "e", reviewer: "r" },
@@ -111,7 +114,7 @@ describe("gateway client", () => {
     const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push(String(url));
       expect(init?.redirect).toBe("manual");
-      return new Response(JSON.stringify({ version: "1", generation: "gen-7" }), { status: 200 });
+      return Response.json({ version: 1, generation: "gen-7" });
     }) as unknown as typeof fetch;
     const client = new HttpGatewayClient({ baseUrl: "http://127.0.0.1:4000", fetchImpl: fakeFetch });
     const pre = await client.preflight();
@@ -121,9 +124,37 @@ describe("gateway client", () => {
 
   test("preflight rejects a mismatching contract version", async () => {
     const fakeFetch = (async () =>
-      new Response(JSON.stringify({ version: "2", generation: "g" }), { status: 200 })) as unknown as typeof fetch;
+      Response.json({ version: 2, generation: "g" })) as unknown as typeof fetch;
     const client = new HttpGatewayClient({ baseUrl: "http://127.0.0.1:4000", fetchImpl: fakeFetch });
     await expect(client.preflight()).rejects.toThrow(GatewayContractMismatchError);
+  });
+
+  test("a failed preflight cannot leave a previous generation authorized", async () => {
+    let version = 1;
+    const fakeFetch = (async () => Response.json({ version, generation: "g" })) as unknown as typeof fetch;
+    const client = new HttpGatewayClient({ baseUrl: "http://127.0.0.1:4000", fetchImpl: fakeFetch });
+    await client.preflight();
+    version = 2;
+    await expect(client.preflight()).rejects.toThrow(GatewayContractMismatchError);
+    expect(client.lastPreflight).toBeNull();
+    await expect(client.chat({ sessionId: "s", prompt: "p", opId: "o", maxMicrousd: 1 })).rejects.toThrow(
+      GatewayPreflightRequiredError
+    );
+  });
+
+  test("getOp accepts only matching receipts with a wire status", async () => {
+    const opId = "plan-0";
+    let receipt: unknown;
+    const fakeFetch = (async () => Response.json(receipt)) as unknown as typeof fetch;
+    const client = new HttpGatewayClient({ baseUrl: "http://127.0.0.1:4000", fetchImpl: fakeFetch });
+    for (const status of ["in_flight", "done", "failed"]) {
+      receipt = { opId, status };
+      expect(await client.getOp(opId)).toEqual({ opId, state: status });
+    }
+    receipt = { opId: "another-op", status: "done" };
+    expect(await client.getOp(opId)).toBeNull();
+    receipt = { opId, state: "done" };
+    expect(await client.getOp(opId)).toBeNull();
   });
 
   test("preflight refuses a redirect (redirect: manual)", async () => {
@@ -147,7 +178,7 @@ describe("gateway client", () => {
     let seen: Headers | null = null;
     const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       if (String(url).endsWith("/v1/contract")) {
-        return new Response(JSON.stringify({ version: "1", generation: "gen-7" }), { status: 200 });
+        return Response.json({ version: 1, generation: "gen-7" });
       }
       seen = new Headers(init?.headers as Record<string, string>);
       return new Response(
@@ -162,14 +193,15 @@ describe("gateway client", () => {
     expect(res.usage.microusd).toBe(42);
     expect(seen!.get("X-Rora-Contract-Version")).toBe("1");
     expect(seen!.get("X-Rora-Expected-Generation")).toBe("gen-7");
-    expect(seen!.get("X-Rora-Max-Microusd")).toBe("100");
+    expect(seen!.get("X-Rora-Max-Cost-Microusd")).toBe("100");
+    expect(seen!.has("X-Rora-Max-Microusd")).toBe(false);
     expect(seen!.get("X-Rora-Exclude-Family")).toBe("qwen");
   });
 
   test("a 409 generation conflict invalidates the preflight", async () => {
     const fakeFetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("/v1/contract")) {
-        return new Response(JSON.stringify({ version: "1", generation: "gen-7" }), { status: 200 });
+        return Response.json({ version: 1, generation: "gen-7" });
       }
       return new Response(JSON.stringify({ error: {} }), { status: 409 });
     }) as unknown as typeof fetch;
@@ -181,6 +213,110 @@ describe("gateway client", () => {
       GatewayPreflightRequiredError
     );
   });
+});
+
+describe("runner ↔ gateway HTTP contract", () => {
+  const opId = "runner.wire-1";
+
+  async function withGateway(
+    check: (client: HttpGatewayClient) => Promise<void>,
+    fault?: { version: 2 | "1" } | { status: "completed" },
+  ) {
+    const saved = new Map<string, string | undefined>();
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: () => Response.json({
+        id: "chatcmpl-mock", object: "chat.completion", created: 1, model: "qwen2.5-coder-3b",
+        choices: [{ index: 0, message: { role: "assistant", content: "pong" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    });
+    try {
+      for (const key of ["OLLAMA_URL", "OLLAMA_MODEL", "SEMANTIC_ROUTER_URL", "OMNIROUTE_URL", "RORA_CLOUD_FALLBACK", "CLOUD_FALLBACKS"]) {
+        saved.set(key, process.env[key]);
+        delete process.env[key];
+      }
+      process.env.OLLAMA_URL = `http://127.0.0.1:${upstream.port}`;
+      process.env.OLLAMA_MODEL = "qwen2.5-coder-3b";
+      const gpuGuard = new GpuGuard({}, async (kind) => kind === "gpu" ? "0,mock,0,0,24576,30" : "");
+      await gpuGuard.poll();
+      const app = createApp({ ollama: ollamaEngine, gpuGuard, apps: [] });
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(req) {
+          const res = await app.fetch(req);
+          if (!fault || !res.ok) return res;
+          const path = "version" in fault ? "/v1/contract" : `/v1/ops/${opId}`;
+          if (new URL(req.url).pathname !== path) return res;
+          // Corrupt only the field under test, never normalize a successful response.
+          return Response.json({ ...(await res.json() as Record<string, unknown>), ...fault });
+        },
+      });
+      try {
+        await check(new HttpGatewayClient({ baseUrl: `http://127.0.0.1:${server.port}` }));
+      } finally {
+        await server.stop(true);
+      }
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await upstream.stop(true);
+    }
+  }
+
+  // Seed via HTTP independently of runner preflight: either decoder can regress alone.
+  async function postOp(client: HttpGatewayClient) {
+    const res = await fetch(`${client.baseUrl}/v1/chat/completions`, {
+      method: "POST", redirect: "manual",
+      headers: { "content-type": "application/json", "X-Rora-Op-Id": opId },
+      body: JSON.stringify({ model: "rora:autofrontiergpu", local_only: true, messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { choices: { message: { content: string } }[] };
+    expect(body.choices[0].message.content).toBe("pong");
+  }
+
+  test("preflight accepts the gateway's numeric v1 and active generation", () =>
+    withGateway(async (client) => {
+      const res = await fetch(`${client.baseUrl}/v1/contract`, { redirect: "manual" });
+      expect(res.status).toBe(200);
+      const wire = await res.json() as { version: unknown; generation: string };
+      expect(wire.version).toBe(1);
+      expect(wire.generation).toMatch(/\S/);
+      expect(await client.preflight()).toEqual({ version: "1", generation: wire.generation });
+    }));
+
+  test("preflight rejects numeric v2", () =>
+    withGateway(async (client) => {
+      await expect(client.preflight()).rejects.toThrow(GatewayContractMismatchError);
+      expect(client.lastPreflight).toBeNull();
+    }, { version: 2 }));
+
+  test("preflight rejects string '1' without coercion", () =>
+    withGateway(async (client) => {
+      await expect(client.preflight()).rejects.toThrow(GatewayHttpError);
+      expect(client.lastPreflight).toBeNull();
+    }, { version: "1" }));
+
+  test("getOp reads status done from a real chat receipt", () =>
+    withGateway(async (client) => {
+      await postOp(client);
+      const res = await fetch(`${client.baseUrl}/v1/ops/${opId}`, { redirect: "manual" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ opId, status: "done", httpStatus: 200 });
+      expect(await client.getOp(opId)).toEqual({ opId, state: "done" });
+    }));
+
+  test("getOp rejects a receipt with an unknown status", () =>
+    withGateway(async (client) => {
+      await postOp(client);
+      const res = await fetch(`${client.baseUrl}/v1/ops/${opId}`, { redirect: "manual" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ opId, status: "completed" });
+      expect(await client.getOp(opId)).toBeNull();
+    }, { status: "completed" }));
 });
 
 /* ------------------------------- engine ------------------------------- */
@@ -344,6 +480,27 @@ describe("engine state machine", () => {
     const out = await makeEngine({ gateway, store }).run();
     expect(out.terminal).toBe("BLOCKED");
     expect(out.reason).toContain("unparseable plan");
+  });
+
+  test("done with a lost reply blocks without retry or zero-cost reconciliation", async () => {
+    const store = new JobStore({ dbPath: join(root, "jobs.sqlite"), canonicalRoot: root });
+    try {
+      let chatCalls = 0;
+      const gateway = new FakeGateway(() => {
+        chatCalls += 1;
+        throw new Error("connection reset");
+      });
+      gateway.opState = "done";
+      const out = await makeEngine({ gateway, store }).run();
+      expect(chatCalls).toBe(1);
+      expect(out.terminal).toBe("BLOCKED");
+      expect(out.uncertainOpId).toBe("plan-0");
+      expect(out.spentMicrousd).toBe(0);
+      expect(store.listUncertainOps("job-1")).toEqual([{ opId: "plan-0", reservedMicrousd: 100 }]);
+      expect(out.reason).toContain("op plan-0 completed but the reply was lost");
+    } finally {
+      store.close();
+    }
   });
 
   test("uncertain spend blocks with uncertainOpId and never retries", async () => {
