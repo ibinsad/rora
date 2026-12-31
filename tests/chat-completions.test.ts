@@ -188,6 +188,17 @@ describe("POST /v1/chat/completions", () => {
     }
   });
 
+  test("malformed JSON body returns 400 invalid_body, not 500", async () => {
+    const res = await createApp({ ollama: ollamaEngine }).request(CHAT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not valid json",
+    });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("invalid_body");
+  });
+
   test("GET /health and POST /v1/plan stay backward compatible", async () => {
     const app = createApp();
     const health = await app.request("/health");

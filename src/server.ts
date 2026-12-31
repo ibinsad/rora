@@ -686,7 +686,12 @@ export function createApp(deps: AppDeps = {}) {
     const hasContract = e4Headers.some(h => c.req.header(h) !== undefined);
     let e4OpRegistered = false;
     const handle = async ():Promise<Response> => {
-    const rawBody = await c.req.json();
+    let rawBody: Record<string, unknown>;
+    try {
+      rawBody = await c.req.json() as Record<string, unknown>;
+    } catch {
+      return c.json({ error: { message: "invalid_body", type: "invalid_request_error", code: "invalid_body" } }, 400);
+    }
     let body: z.infer<typeof ChatRequestSchema>;
     try {
       body = ChatRequestSchema.parse(rawBody);
