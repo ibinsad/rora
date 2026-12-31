@@ -1,107 +1,84 @@
-# RORA
+# RORA — Self-hosted AI Control Plane (Alpha)
 
-Self-hosted, local-first AI gateway for coding agents and LLMs.
-
-RORA gives you one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1` in front of your local runners (Ollama, LM Studio, Seppia, Strata, Basalt, vLLM). One command sets everything up, requests are routed Fast/Slow, PII and secrets are redacted, a semantic cache absorbs repeats, a built-in web UI lives at `/ui`, and inference parameters plus LoRA adapters are auto-tuned.
-
-> **Why "RORA"?** Router of Routers Architecture: it coordinates multiple routers, local runners and cloud models behind a single interface, picking the fastest, cheapest or most private path per request.
+Self-hosted, local-first OpenAI-compatible AI gateway for coding agents and LLMs. One command sets everything up, requests are routed Fast/Slow, PII and secrets are redacted, a semantic cache absorbs repeats, and inference parameters plus LoRA adapters are auto-tuned.
 
 **Status:** v0.9.0 — Bun + TypeScript, tests passing.
 
-## What's in v0.9.0
+## Why Put RORA in Your AI Stack?
 
-- **Local runner orchestration:** `rora run` executes bounded coding jobs against a policy-gated workspace (cap microusd, file-op budget, stall guard, fencing token, abort), with `rora job resume`, `rora status`, `rora explain` and pure peek `POST /v1/plan`.
-- **Audit Bundle + Privacy Receipt:** every terminal state publishes a SHA-256-manifested bundle (`summary.json`, `diff.patch`, `verify.log`, `review.json`, `privacy-receipt.json`) sanitized for secrets.
-- **Telemetry & local dashboard:** read-only `GET /v1/telemetry` (gpu/providers/routing/costs, live counters bounded) behind peer/Host local guards, plus a separate authenticated dashboard (`rora dashboard`, 127.0.0.1:4010) with one-shot bootstrap auth, ACL-verified secret file, jobs panel, verified bundle reader and abort.
-- **Gateway hardening:** Fast/Slow routing with sticky + EWMA + hedging + cascade, semantic cache isolation, stream-aware tool registry, anti-replay, isolated benchmark `bench/gateway.ts`.
+RORA coordinates multiple routers, local runners and cloud models behind a single interface, picking the fastest, cheapest or most private path per request. It gives you **one OpenAI-compatible endpoint at `http://127.0.0.1:4000/v1`** in front of your local runners (Ollama, LM Studio, Seppia, Strata, Basalt, vLLM), with automatic model discovery, adapter tracking in `.loras/`, and dynamic `/v1/models` lookup.
+
+### Value for You
+
+- **Local Runner Auto-Discovery** — detects Ollama, LM Studio, Seppia, Strata, Basalt, vLLM, estimates default models on CPU/RAM and tracks adapters in `.loras/`.
+- **Real Alias & Fast/Slow Routing** — `rora-auto`, `rora-fast` and `rora-slow` translated to real models (`OLLAMA_MODEL` / `RORA_SLOW_MODEL`), keeping any explicit model intact; exposes `X-Rora-Model` and `X-Rora-Variant` with `X-ControlPlane-Explain: true`.
+- **Coding-Agent Ready** — full passthrough of `tools`, `tool_choice`, `tool_calls`, `role:"tool"`, `role:"developer"`, `max_completion_tokens`, response format, multimodal arrays, SSE streaming and `AbortSignal`.
+- **Privacy Redaction & Context-Aware Cache** — end-to-end PII unmasking across history and text blocks before upstream; cache indexed by model + temperature + conversation with automatic bypass on `tools`. Reversible client-side unmasking restores original values (`RORA_PRIVACY_UNMASK=false`).
+- **Direct OpenAI-Compatible Cloud Routing** — forward straight to providers (`openai/`, `openrouter/`, `deepseek/`, `groq/`, `gemini/`, `rora-cloud`) with a privacy hard-guard (PII never leaves for cloud), opt-in failover (`RORA_CLOUD_FALLBACK=true`), local API-key forwarding and dynamic `/v1/models`.
+- **Native Anthropic Endpoint** — `POST /v1/messages` (JSON, streaming SSE, `tool_use`/`tool_result`) plus `bun run connect claude-code` exporting `ANTHROPIC_BASE_URL`.
+- **Automatic ParamAutoTuner Persistence** — tuner state written via temp file + rename; outcomes tracked by exact `variantId` so concurrent promotions/rollbacks never misattribute latency.
+- **Built-In Web Dashboard (`/ui`) & Live Param Tuning** — live Playground, P50/P95 metrics, Director HITL queue, Quick Connect and `ParamAutoTuner` champion/challenger applied live to requests (with rollback and QLoRA flywheel planner).
+
+## Current Scope & Roadmap
+
+- **Runtime LoRA loading** — `.loras/` detected and tracked in `model-profiles.yaml` and `src/core/3-router/config-snapshot.ts`; clean checkout works without local profile file.
+- **Effort tiers** — reasoning effort levels `none | low | medium | high | xhigh | max`; tier router maps principal/pinned/downgrade decisions accordingly.
+- **Free-tier hedging** — budget reservation in **`microusd`** with fail-safe terminal states `BLOCKED (uncertain_outcome)`, `BUDGET_EXHAUSTED`, `TIMEOUT`, `ABORTED`; no blind retries.
+- **Non-stream cascade validated against JSON Schema** — verifier-cascade tests pass deterministically.
+- **Hot-reload LKG** — last-known-good generation swap for the verified pair (routingHash || profilesHash); identical generation = idempotent no-op; slow reload can never replace newer snapshot.
+- **Roadmap (v0.9.1)** — extensible custom profiles via YAML + hot-reload LKG; currently experimental.
+
+## Known Limitations (v0.9.0)
+
+- The `tool_call_id` registry is in-memory only: entries lost on restart and subject to TTL/LRU eviction once settled.
+- Untracked tool results are fail-open with structured `tool_call_untracked_fail_open` trace.
+- No durable exactly-once guarantee on ambiguous upstream outcomes (timeout/mid-flight drop): receipt released for retry.
+- Pending IDs pinned without expiry can only be drained by upstream timeout; stuck upstream may hold registry slots until wall-time timeout fires.
+- **What RORA is not**: not a SaaS multi-tenant proxy, not a full OS replacement, does not require external DBs, and does not substitute for host-level sandbox when absent on the target machine.
 
 ## Quick Start & Verification
-
-```bash
-bun run verify:all          # full test suite + gates
-bun run bench/gateway.ts    # isolated gateway overhead benchmark
-```
-
-Release notes: [docs/v0.5-release.md](./docs/v0.5-release.md) — history: [CHANGELOG.md](./CHANGELOG.md).
-
-## Quick Start (30 seconds)
 
 ```bash
 git clone https://github.com/ibinsad/rora.git
 cd rora
 bun install
-bun run setup -- --yes
-bun run up -- --self-test --open
+bun run setup -- --yes          # full guided config (Fast/Slow models, LLM params, security, LoRA)
+bun run up -- --self-test --open   # zero-config launch, self-test, interactive UI
 ```
 
-- Full guided config (Fast/Slow models, LLM params, security, LoRA): `bun run setup -- --detailed`
+- Full guided config: `bun run setup -- --detailed`
 - Restore previous config backup: `bun run setup -- --restore`
-- Dashboard & Playground at `http://127.0.0.1:4000/ui` (auto-falls back to the first free port, e.g. `4001`).
+- Dashboard & Playground at `http://127.0.0.1:4000/ui` (auto-falls back to first free port, e.g. `4001`).
+- Local environment check: `bun run doctor`
+
+```bash
+# 1. Clean checkout + frozen deps
+bun install --frozen-lockfile
+
+# 2. Full test suite
+bun test              # expects 603/603 PASS (0 fail, 0 skipped) on Windows and Linux ubuntu-latest
+
+# 3. Read-only environment check
+rora doctor
+```
 
 ## Connect Your Agent or IDE
 
 ```bash
-bun run connect cursor          # optional: --url, --model, --json
+bun run connect <agent> [--url <url>] [--model <model>] [--key <key>]
 ```
 
 Supported clients: `cursor`, `hermes`, `open-webui`, `opencode`, `continue`, `roo-code`, `cline`, `aider`, `codex`, `claude-code`.
 
 ## What Works Today
 
-- **Local Runner Auto-Discovery:** detects Ollama, LM Studio, Seppia, Strata, Basalt, vLLM, estimates default models on CPU/RAM and detects adapters in `.loras/`.
-- **Real Alias & Fast/Slow Routing:** `rora-auto`, `rora-fast` and `rora-slow` are translated to real models (`OLLAMA_MODEL` / `RORA_SLOW_MODEL`), keeping any explicit model intact; exposes `X-Rora-Model` and `X-Rora-Variant` with `X-ControlPlane-Explain: true`.
-- **Coding-Agent Ready (`/v1/chat/completions` & `/v1/responses`):** full passthrough of `tools`, `tool_choice`, `tool_calls`, `role: "tool"`, `role: "developer"`, `max_completion_tokens`, `response_format`, multimodal `content` arrays, SSE streaming and `AbortSignal`.
-- **End-to-End Privacy Redaction & Context-Aware Cache:** redacts email, phone numbers, `password:`/`token=`/`secret=` and API keys across the entire history and text blocks of arrays before upstream; cache is indexed on model + temperature + full conversation with automatic bypass on `tools`. Reversible client-side PII unmasking restores the original values on the JSON response (opt out with `RORA_PRIVACY_UNMASK=false`).
-- **Direct OpenAI-Compatible Cloud Routing:** `openai/`, `openrouter/`, `deepseek/`, `groq/`, `gemini/` and `rora-cloud` forward straight to the provider with a privacy hard-guard (PII never leaves for cloud), opt-in failover (`RORA_CLOUD_FALLBACK=true`), local API-key forwarding and a dynamic `GET /v1/models`.
-- **Native Anthropic Endpoint:** `POST /v1/messages` (JSON, streaming SSE, `tool_use`/`tool_result`) plus `bun run connect claude-code` exporting `ANTHROPIC_BASE_URL`.
-- **Atomic ParamAutoTuner Persistence:** tuner state is written via temp file + rename and outcomes are tracked by exact `variantId`, so concurrent promotions/rollbacks never misattribute latency.
-- **Built-In Web Dashboard (`/ui`) & Live Param Tuning:** live Playground, P50/P95 metrics, Director HITL queue, Quick Connect and `ParamAutoTuner` champion/challenger applied live to requests (with rollback and QLoRA planner via `/admin/tuning*`).
-- **Local-First Security:** loopback-only bind `127.0.0.1` (refuses `0.0.0.0` without auth), `RORA_ADMIN_TOKEN`, optional virtual keys and budgets.
-
-## Current Scope & Roadmap
-
-- **Runtime LoRA loading:** `.loras/` is detected and tracked in `model-profiles.yaml` and `/admin/tuning`, while dynamic loading for individual runners is planned.
-- **Status:** young project (v0.9.0), designed for local use and active experimentation on coding agents.
-
-## Known Limitations (v0.9.0)
-
-- The `tool_call_id` registry is in-memory only: entries are lost on restart and subject to TTL expiry / LRU eviction once settled.
-- Untracked tool results are fail-open with a structured `tool_call_untracked_fail_open` trace.
-- No durable exactly-once guarantee on ambiguous upstream outcomes (timeout/mid-flight drop): the receipt is released for retry.
-- Pending IDs pinned without expiry can only be drained by the upstream timeout; a stuck upstream can hold registry slots until the wall-time timeout fires.
-
-## CLI Reference
-
-| Command | Flags |
-| --- | --- |
-| `bun run setup` | `--yes`, `--detailed`, `--restore`, `--json` |
-| `bun run up` | `--self-test`, `--open`, `--docker`, `--profile`, `--no-worker` |
-| `bun run connect <agent>` | `--url`, `--model`, `--json` |
-| `bun run cli doctor` | — |
-| `bun run cli plan "<prompt>"` | — |
-| `bun run verify:all` | — |
-
-## API Endpoints
-
-| Endpoint | Method | Description |
-| --- | --- | --- |
-| `/health` | GET | Health check and version |
-| `/ui` | GET | Dashboard and playground |
-| `/v1/models` | GET | OpenAI-compatible model list |
-| `/v1/plan` | POST | Deterministic L0/L1 planning dry-run |
-| `/v1/chat/completions` | POST | OpenAI chat completions (streaming + JSON) |
-| `/v1/responses` | POST | OpenAI Responses API |
-| `/admin/status` | GET | Director, HITL and breaker status |
-| `/admin/traces` | GET | Recent OTLP spans |
-| `/admin/hitl` | GET/POST | List or create HITL sessions |
-| `/admin/director/mode` | POST | Set director mode (off/learning/autonomous) |
-| `/admin/tuning` | GET | Current champion params |
-| `/admin/tuning/challenger` | POST | Propose challenger params |
-| `/admin/tuning/evaluate` | POST | Evaluate and promote challenger |
-| `/admin/tuning/rollback` | POST | Rollback to previous champion |
-| `/admin/tuning/flywheel` | GET | QLoRA flywheel plan |
-
-Key headers: `X-ControlPlane-Explain`, `Idempotency-Key`, `X-Rora-Session-Id`, `X-Rora-Variant`.
+- **Local Runner Auto-Discovery** — detects Ollama, LM Studio, Seppia, Strata, Basalt, vLLM, estimates default models on CPU/RAM and detects adapters in `.loras/`.
+- **Real Alias & Fast/Slow Routing** — `rora-auto`, `rora-fast` and `rora-slow` translated to real models (`OLLAMA_MODEL` / `RORA_SLOW_MODEL`); exposes `X-Rora-Model` and `X-Rora-Variant` with `X-ControlPlane-Explain: true`.
+- **Coding-Agent Ready** (`/v1/chat/completions` & `/v1/responses`): full passthrough of tools/call/tool_choice/response_format/multimodal content arrays, SSE streaming and `AbortSignal`.
+- **End-to-End Privacy Redaction & Context-Aware Cache** — reversible client-side PII unmasking.
+- **Direct OpenAI-Compatible Cloud Routing** — forward straight to provider with privacy hard-guard, opt-in failover, local API-key forwarding and dynamic `/v1/models`.
+- **Zero-config setup** — `bun run setup` with `--yes`, `--detailed`, `--restore`, auto-discovery of 6 local runners, hardware sizing and `.loras/` detection.
+- **Live E2E Smoke Suite** — `bun run scripts/smoke-e2e.ts` green; `verify:all` script covers typecheck + tests + gates.
 
 ## Docker Compose (optional)
 
@@ -118,3 +95,9 @@ bun run up -- --docker --profile routers
 - [docs/v0.5-release.md](./docs/v0.5-release.md)
 - [CHANGELOG.md](./CHANGELOG.md)
 - [CONTRIBUTING.md](./CONTRIBUTING.md)
+
+---
+
+## Release Notes (v0.9.0)
+
+See `%TEMP%\rora-v090-release-notes.md` (scratch copy) — published release notes at https://github.com/ibinsad/rora/releases/tag/v0.9.0.
