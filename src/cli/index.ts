@@ -80,17 +80,35 @@ async function main(argv: string[]) {
   const cmd = argv[2];
   if (cmd === "doctor") {
     const opts: DoctorOptions = {};
-    for (const arg of argv.slice(4)) {
-      if (arg.startsWith("--format=")) opts.format = arg.slice("--format=".length) as DoctorOptions["format"];
-      if (arg === "--emit-patch") opts.emitPatch = true;
-      if (arg === "--probe-loopback") opts.probeLoopback = true;
+    for (let i = 2; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === cmd) continue;
+      if (arg === "--format" && i + 1 < argv.length) {
+        opts.format = argv[i + 1] as DoctorOptions["format"];
+        i++;
+        continue;
+      }
+      if (arg.startsWith("--format=")) {
+        opts.format = arg.slice("--format=".length) as DoctorOptions["format"];
+        continue;
+      }
+      if (arg === "--emit-patch") {
+        opts.emitPatch = true;
+        continue;
+      }
+      if (arg === "--probe-loopback") {
+        opts.probeLoopback = true;
+        continue;
+      }
       if (arg.startsWith("--probe-port=")) {
         const p = Number(arg.slice("--probe-port=".length));
         opts.probePorts = (opts.probePorts ?? []).concat(p);
+        continue;
       }
       if (arg.startsWith("--exclude-port=")) {
         const p = Number(arg.slice("--exclude-port=".length));
         opts.excludePorts = (opts.excludePorts ?? []).concat(p);
+        continue;
       }
     }
     const exitCode = await runDoctorAsync(process.cwd(), opts);

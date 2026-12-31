@@ -41,7 +41,10 @@ export async function runRunnerCommand(argv: string[], opts: RunCliOptions = {})
   const args = argv.slice(3);
   const get = (flag: string): string | undefined => {
     const i = args.indexOf(flag);
-    return i >= 0 ? args[i + 1] : undefined;
+    if (i >= 0 && i + 1 < args.length) return args[i + 1];
+    const j = args.indexOf(flag + "=");
+    if (j >= 0) return args[j].slice(flag.length + 1);
+    return undefined;
   };
   const contractFile = get("--contract") ?? opts.contractFile;
   const dbPath = get("--db") ?? opts.dbPath;
