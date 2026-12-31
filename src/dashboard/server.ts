@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 
 import { JobStore } from "../runner/store";
 import { createSecretFile, removeSecretFile } from "../utils/secret-file-acl";
-import { renderDashboardHtml } from "./ui";
+import { dashboardCss, dashboardJs, renderDashboardHtml } from "./ui";
 
 export const DASHBOARD_DEFAULT_PORT = 4010;
 export const DASHBOARD_FORBIDDEN_PORT = 4000;
@@ -148,8 +148,20 @@ export function createDashboardApp(opts: DashboardOptions): DashboardApp {
 
   app.get("/api/telemetry", async (c) => {
     if (!sessionOf(c)) return c.json({ error: "unauthenticated" }, 401);
-    const upstream = await fetch(`${opts.gatewayUrl}/v1/telemetry`, { redirect: "manual" });
+    let upstream: Response;
+    try {
+      upstream = await fetch(`${opts.gatewayUrl}/v1/telemetry`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
+    } catch (err) {
+      const detail = (err as Error).name === "TimeoutError" ? "timeout" : "fetch failed";
+      return c.json({ error: { code: "gateway_unavailable", detail } }, detail === "timeout" ? 503 : 502);
+    }
+    if (!upstream.ok) return c.json({ error: { code: "gateway_unavailable", detail: `upstream status ${upstream.status}` } }, 502);
     const body = await upstream.text();
+    try {
+      JSON.parse(body);
+    } catch {
+      return c.json({ error: { code: "gateway_unavailable", detail: "invalid upstream json" } }, 502);
+    }
     return new Response(body, { status: upstream.status, headers: { "Content-Type": "application/json" } });
   });
 
@@ -213,6 +225,16 @@ export function createDashboardApp(opts: DashboardOptions): DashboardApp {
   app.get("/", (c) => {
     if (!localHostOk(c)) return c.body("forbidden: local host", 403);
     return c.html(renderDashboardHtml());
+  });
+
+  app.get("/app.js", (c) => {
+    if (!localHostOk(c)) return c.body("forbidden: local host", 403);
+    return c.body(dashboardJs, 200, { "Content-Type": "application/javascript; charset=utf-8" });
+  });
+
+  app.get("/app.css", (c) => {
+    if (!localHostOk(c)) return c.body("forbidden: local host", 403);
+    return c.body(dashboardCss, 200, { "Content-Type": "text/css; charset=utf-8" });
   });
 
   return {

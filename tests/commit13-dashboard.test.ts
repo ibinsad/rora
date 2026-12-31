@@ -12,9 +12,12 @@ let dir: string;
 let closes: Array<() => Promise<void>> = [];
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "rora-dash-")); });
 afterEach(async () => {
-  for (const c of closes) await c();
-  closes = [];
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    await Promise.all(closes.map((close) => close()));
+  } finally {
+    closes = [];
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function start(opts: Record<string, unknown> = {}) {
@@ -30,6 +33,56 @@ async function login(url: string, token: string, headers: Record<string, string>
     body: JSON.stringify({ token }),
   });
 }
+
+const dashboardCsp = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+const inlineMarkup = /<style\b|\b(?:style|on\w+)\s*=/i;
+
+async function publicAsset(url: string, path: string, mime: string) {
+  const response = await fetch(url + path, { redirect: "manual" });
+  expect(response.status).toBe(200);
+  const type = response.headers.get("content-type");
+  expect(mime === "text/html" ? type?.toLowerCase() : type).toBe(`${mime}; charset=utf-8`);
+  expect(response.headers.get("content-security-policy")).toBe(dashboardCsp);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  const text = await response.text();
+  expect(text.trim().length).toBeGreaterThan(0);
+  return text;
+}
+
+test("dashboard HTML loads only same-origin assets after DOM parsing under the exact CSP", async () => {
+  const { url } = await start();
+  const html = await publicAsset(url, "/", "text/html");
+  expect(html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi)).toEqual(['<script src="/app.js" defer></script>']);
+  expect(html).toContain('<link rel="stylesheet" href="/app.css">');
+  expect(html).not.toMatch(inlineMarkup);
+});
+
+test("dashboard serves public JavaScript with no inline handlers or styles in dynamic markup", async () => {
+  const { url } = await start();
+  const js = await publicAsset(url, "/app.js", "application/javascript");
+  expect(js).not.toMatch(inlineMarkup);
+  expect(js).not.toMatch(/<script\b/i);
+  expect(new Bun.Transpiler({ loader: "js" }).transformSync(js)).toContain("/api/auth/login");
+  expect(js).toContain("/api/auth/logout");
+  expect(js).toContain("refresh().catch(showLogin)");
+});
+
+test("dashboard serves a public stylesheet with complete rules", async () => {
+  const { url } = await start();
+  const css = await publicAsset(url, "/app.css", "text/css");
+  expect(css).toMatch(/:root\s*\{\s*color-scheme:\s*dark;/);
+  expect(css).toMatch(/#login\s*\{[^}]*max-width:/);
+  expect(css).toMatch(/^(?:\s*[.#:\w][\w.#:, -]*\{(?:\s*[\w-]+:\s*[^;{}]+;)+\s*\})+\s*$/);
+});
+
+test("dashboard rejects hostile Host for HTML and both public assets", async () => {
+  const { url } = await start();
+  for (const path of ["/", "/app.js", "/app.css"]) {
+    const response = await fetch(url + path, { headers: { host: "evil.example" }, redirect: "manual" });
+    expect(response.status).toBe(403);
+  }
+});
 
 test("bootstrap login is one-shot, deletes the file and rejects reuse", async () => {
   const { url, bootstrap } = await start();
@@ -74,6 +127,42 @@ test("telemetry proxies the gateway read-only", async () => {
   expect(await r.json()).toEqual({ gpu: { state: "IDLE" } });
 });
 
+test("telemetry fails cleanly on gateway down, timeout, error and invalid JSON", async () => {
+  const down = await start({ gatewayUrl: "http://127.0.0.1:1" });
+  const loginDown = await login(down.url, down.bootstrap.token);
+  const cookieDown = loginDown.headers.get("set-cookie")!.split(";")[0]!;
+  const rDown = await fetch(`${down.url}/api/telemetry`, { headers: { cookie: cookieDown } });
+  expect(rDown.status).toBe(502);
+  expect(await rDown.json()).toEqual({ error: { code: "gateway_unavailable", detail: "fetch failed" } });
+
+  const slow = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Promise<Response>(() => {}) });
+  closes.push(() => slow.stop());
+  const slowApp = await start({ gatewayUrl: `http://127.0.0.1:${slow.port}` });
+  const loginSlow = await login(slowApp.url, slowApp.bootstrap.token);
+  const cookieSlow = loginSlow.headers.get("set-cookie")!.split(";")[0]!;
+  const rSlow = await fetch(`${slowApp.url}/api/telemetry`, { headers: { cookie: cookieSlow } });
+  expect(rSlow.status).toBe(503);
+  expect(await rSlow.json()).toEqual({ error: { code: "gateway_unavailable", detail: "timeout" } });
+
+  const err = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("boom", { status: 500 }) });
+  closes.push(() => err.stop());
+  const errApp = await start({ gatewayUrl: `http://127.0.0.1:${err.port}` });
+  const loginErr = await login(errApp.url, errApp.bootstrap.token);
+  const cookieErr = loginErr.headers.get("set-cookie")!.split(";")[0]!;
+  const rErr = await fetch(`${errApp.url}/api/telemetry`, { headers: { cookie: cookieErr } });
+  expect(rErr.status).toBe(502);
+  expect(await rErr.json()).toEqual({ error: { code: "gateway_unavailable", detail: "upstream status 500" } });
+
+  const bad = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{oops", { status: 200 }) });
+  closes.push(() => bad.stop());
+  const badApp = await start({ gatewayUrl: `http://127.0.0.1:${bad.port}` });
+  const loginBad = await login(badApp.url, badApp.bootstrap.token);
+  const cookieBad = loginBad.headers.get("set-cookie")!.split(";")[0]!;
+  const rBad = await fetch(`${badApp.url}/api/telemetry`, { headers: { cookie: cookieBad } });
+  expect(rBad.status).toBe(502);
+  expect(await rBad.json()).toEqual({ error: { code: "gateway_unavailable", detail: "invalid upstream json" } });
+});
+
 test("jobs list reads SQLite without creating it and abort persists", async () => {
   const dbPath = join(dir, "runner.db");
   const { url, bootstrap } = await start({ dbPath, canonicalRoot: dir });
@@ -82,8 +171,11 @@ test("jobs list reads SQLite without creating it and abort persists", async () =
   const { csrfToken } = await login2.json();
   expect((await (await fetch(`${url}/api/jobs`, { headers: { cookie } })).json()).jobs).toEqual([]);
   const store = new JobStore({ dbPath, canonicalRoot: dir });
-  store.registerJob({ jobId: "job-1", contractHash: "h", capMicrousd: 100 });
-  store.close();
+  try {
+    store.registerJob({ jobId: "job-1", contractHash: "h", capMicrousd: 100 });
+  } finally {
+    store.close();
+  }
   const jobs = (await (await fetch(`${url}/api/jobs`, { headers: { cookie } })).json()).jobs;
   expect(jobs).toHaveLength(1);
   const ok = await fetch(`${url}/api/jobs/job-1/abort`, {
@@ -91,8 +183,11 @@ test("jobs list reads SQLite without creating it and abort persists", async () =
   });
   expect(ok.status).toBe(200);
   const store2 = new JobStore({ dbPath, canonicalRoot: dir });
-  expect(store2.isAbortRequested("job-1")).toBe(true);
-  store2.close();
+  try {
+    expect(store2.isAbortRequested("job-1")).toBe(true);
+  } finally {
+    store2.close();
+  }
 });
 
 test("bundle is SHA-256 verified and tampering blocks rendering", async () => {

@@ -1,15 +1,8 @@
 /**
  * Dashboard UI (Commit 13) — single HTML page, zero CDN, zero framework.
- * All dynamic values are inserted client-side via textContent (never innerHTML),
- * so hostile goal/log content cannot inject markup.
+ * Serve static assets separately so the page needs no inline scripts or styles.
  */
-export function renderDashboardHtml(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>RORA Dashboard</title>
-<style>
+export const dashboardCss = `
 :root { color-scheme: dark; }
 body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: #101216; color: #e6e8ee; }
 header { padding: 14px 20px; border-bottom: 1px solid #262a33; display: flex; gap: 16px; align-items: center; }
@@ -24,7 +17,16 @@ code { background: #0c0e12; padding: 2px 6px; border-radius: 4px; }
 #login input { width: 100%; box-sizing: border-box; background: #0c0e12; color: #e6e8ee; border: 1px solid #3a4152; border-radius: 6px; padding: 8px; }
 .err { color: #ff8f8f; }
 .muted { color: #8a90a0; }
-</style>
+`;
+
+export function renderDashboardHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RORA Dashboard</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
 </head>
 <body>
 <div id="login" hidden>
@@ -43,7 +45,11 @@ code { background: #0c0e12; padding: 2px 6px; border-radius: 4px; }
   <section id="p-jobs"><h2>Runner Jobs</h2><div class="muted">loading…</div></section>
 </main>
 </div>
-<script>
+</body>
+</html>`;
+}
+
+export const dashboardJs = `
 "use strict";
 const $ = (id) => document.getElementById(id);
 let csrf = null;
@@ -81,15 +87,15 @@ function renderJobs(jobs) {
     td("<code>" + esc(j.job_id) + "</code>");
     td(esc(j.state));
     td(esc(j.spent_microusd) + " / " + esc(j.cap_microusd));
-    const abort = document.createElement("button"); abort.textContent = "Abort";
-    abort.onclick = () => abortJob(j.job_id, abort);
-    td(abort.outerHTML);
-    const bundle = document.createElement("button"); bundle.textContent = "View";
-    bundle.onclick = () => viewBundle(j.job_id, bundle);
-    td(bundle.outerHTML);
-    const resume = document.createElement("button"); resume.textContent = "Copy resume";
-    resume.onclick = () => copyResume(j.job_id, resume);
-    td(resume.outerHTML);
+    const action = (label, handler) => {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.addEventListener("click", () => handler(j.job_id, button));
+      td("").appendChild(button);
+    };
+    action("Abort", abortJob);
+    action("View", viewBundle);
+    action("Copy resume", copyResume);
     table.appendChild(tr);
   }
   el.appendChild(table);
@@ -111,16 +117,13 @@ function copyResume(id, btn) {
   const cmd = 'rora job resume "' + id.replace(/"/g, '') + '"';
   navigator.clipboard.writeText(cmd).then(() => { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = "Copy resume"; }, 1200); });
 }
-$("loginBtn").onclick = async () => {
+$("loginBtn").addEventListener("click", async () => {
   $("loginErr").hidden = true;
   const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("token").value }) });
   if (!r.ok) { $("loginErr").textContent = "invalid or expired token"; $("loginErr").hidden = false; return; }
   csrf = (await r.json()).csrfToken;
   showApp(); await refresh();
-};
-$("logout").onclick = async () => { await fetch("/api/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrf } }); showLogin(); };
+});
+$("logout").addEventListener("click", async () => { await fetch("/api/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrf } }); showLogin(); });
 refresh().catch(showLogin);
-</script>
-</body>
-</html>`;
-}
+`;
