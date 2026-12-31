@@ -792,6 +792,7 @@ export function createApp(deps: AppDeps = {}) {
       return bytes !== "unknown" && gpuGuardState === "IDLE" && !gpuStale && gpuGuard.checkCapacity(bytes).ok === false;
     };
     const normalizedProfileModel = normalizeProfileRequest(body.model);
+    if (normalizedProfileModel.error) return c.json({ error: { code: "unknown_profile", message: `unknown profile '${body.model}'. Valid profiles: ${(normalizedProfileModel.valid ?? []).join(", ")}` } }, 400);
     const localCandidate = normalizedProfileModel.profile ? gpuModel : resolveUpstreamModel(body.model, plan.path);
     const vramBlocked = insufficient(localCandidate);
     let tierResolve = resolveTierSynchronous(
@@ -883,6 +884,7 @@ export function createApp(deps: AppDeps = {}) {
     let selectedProfile: { id: ProfileId; target: DispatchTarget } | null = null;
     let profileAlternatives: readonly DispatchTarget[] = [];
     const normalizedProfileModel = normalizeProfileRequest(body.model);
+    if (normalizedProfileModel.error) return c.json({ error: { code: "unknown_profile", message: `unknown profile '${body.model}'. Valid profiles: ${(normalizedProfileModel.valid ?? []).join(", ")}` } }, 400);
     const gpuOnlyProfile = normalizedProfileModel.profile === "rora:autofrontiergpu";
     if (vramBlocked && (gpuOnlyProfile || (!normalizedProfileModel.profile && cloudRes.kind === "none"))) {
       return c.json({ error: { code: "local_vram_insufficient", message: "insufficient local VRAM" } }, 503);

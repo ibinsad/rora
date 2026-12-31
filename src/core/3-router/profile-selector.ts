@@ -134,15 +134,19 @@ export function canonicalExcludeFamily(raw: string | null | undefined): { ok: tr
   return { ok: true, value };
 }
 
-/** Normalize legacy `rora-*` aliases and new `rora:*` profile ids. */
-export function normalizeProfileRequest(raw: string | undefined | null): { profile?: ProfileId; legacyTierAlias?: string } {
+/**
+ * Normalize legacy `rora-*` aliases and new `rora:*` profile ids.
+ * A `rora:*` id that is not a published ProfileId is a strict error
+ * (unknown_profile + the valid list), never a silent fallthrough.
+ */
+export function normalizeProfileRequest(raw: string | undefined | null): { profile?: ProfileId; legacyTierAlias?: string; error?: "unknown_profile"; valid?: readonly string[] } {
   if (!raw) return {};
   const value = raw.trim();
   const lower = value.toLowerCase();
   if (lower.startsWith("rora:")) {
     const candidate = lower as ProfileId;
     if (PROFILE_IDS.includes(candidate)) return { profile: candidate };
-    return {};
+    return { error: "unknown_profile", valid: [...PROFILE_IDS] };
   }
   // Legacy aliases keep their exact v0.6 behavior: returned as-is so the
   // existing tier-router aliasMap stays the single owner of tier mapping.

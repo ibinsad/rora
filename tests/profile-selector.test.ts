@@ -57,7 +57,7 @@ describe("ProfileId contract", () => {
   test("normalizeProfileRequest maps rora:* to ProfileId", () => {
     expect(normalizeProfileRequest("rora:auto")).toEqual({ profile: "rora:auto" });
     expect(normalizeProfileRequest("rora:verify")).toEqual({ profile: "rora:verify" });
-    expect(normalizeProfileRequest("rora:nonexistent")).toEqual({});
+    expect(normalizeProfileRequest("rora:nonexistent")).toEqual({ error: "unknown_profile", valid: [...PROFILE_IDS] });
   });
 });
 
