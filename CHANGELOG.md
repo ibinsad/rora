@@ -2,9 +2,16 @@
 
 ### Added
 - CLI `--version`/`-v` prints the package version.
+- `rora init` and `rora connect` agent snippets now default to model `rora:auto` instead of the legacy alias `rora-auto`.
+- `rora doctor` reports real per-file statuses (`ok` / `missing` / `corrupt`) for the four required configs instead of an empty list.
 
 ### Changed
 - Version bumped to `0.9.1`; `GET /health` reports the package version.
+
+### Fixed
+- `BifrostAdapter.listTools`: real `AbortSignal.timeout(200)` combined with the caller signal on `fetch`; `{}` and `{"tools":"invalid"}` upstream bodies yield an empty tool list instead of a `TypeError`.
+- `ModelInventory.poll`: OmniRoute `200` with `{}` (no `data`/`models` array) preserves the previous cache with a warning; `{"data":[]}` clears the cache normally.
+- OpenAI-compat engine non-stream chat: upstream body `{}` without a valid `choices` array returns `502` instead of a fake `200`.
 
 ## [0.9.0] - 2026-12-30
 

@@ -18,10 +18,12 @@ export class BifrostAdapter {
   }
 
   async listTools(signal?: AbortSignal): Promise<BifrostTool[]> {
-    const res = await fetch(`${this.url()}/tools`, { signal });
+    const timeoutSignal = AbortSignal.timeout(200);
+    const merged = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    const res = await fetch(`${this.url()}/tools`, { signal: merged });
     if (!res.ok) throw new BifrostError(`bifrost ${res.status}`, res.status);
-    const data = (await res.json()) as { tools?: BifrostTool[] };
-    return data.tools ?? [];
+    const data = (await res.json()) as { tools?: unknown };
+    return Array.isArray(data?.tools) ? data.tools : [];
   }
 
   async filterTools(prompt: string, maxTools = 5, signal?: AbortSignal): Promise<BifrostTool[]> {

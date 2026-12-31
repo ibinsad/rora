@@ -112,7 +112,12 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
         void r.body?.cancel().catch(() => {});
         throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
       }
-      return readCompletion(r, charge);
+      const completion = await readCompletion(r, charge);
+      if (!Array.isArray(completion?.choices) || completion.choices.length === 0) {
+        void r.body?.cancel().catch(() => {});
+        throw Object.assign(new Error(`upstream 502 empty completion body`), { retryAfter: r.headers.get("Retry-After") });
+      }
+      return completion;
     },
     async chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response> {
       const r = await post(req, true, signal);

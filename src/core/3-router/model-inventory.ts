@@ -206,9 +206,14 @@ export class ModelInventory {
       const res = await this.opts.fetchImpl(url, { signal: AbortSignal.timeout(this.opts.timeoutMs) });
       if (!res.ok) return;
       const json: unknown = await res.json();
-      const models = extractModels(json);
-      this.cache.length = 0;
-      for (const m of models.slice(0, 256)) this.cache.push(m);
+      const hasData = Array.isArray((json as Record<string, unknown>)?.data);
+      const hasModels = Array.isArray((json as Record<string, unknown>)?.models);
+      if (hasData || hasModels) {
+        this.cache.length = 0;
+        for (const m of extractModels(json).slice(0, 256)) this.cache.push(m);
+      } else {
+        console.warn("[rora] omniroute poll: 200 senza data/models array — keeping previous cache");
+      }
     } catch {
       // graceful degradation: keep previous cache
     } finally {

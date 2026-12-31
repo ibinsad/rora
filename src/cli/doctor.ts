@@ -112,9 +112,10 @@ export async function runDoctor(cwd: string = process.cwd(), opts: DoctorOptions
         JSON.parse(content);
       } else if (trimmed.includes(":") || trimmed.includes(" ")) {
         // light YAML sanity: no tabs, has at least one top-level key
-        if (/\t/.test(content)) throw new Error("tab");
+        if (/\\t/.test(content)) throw new Error("tab");
       }
-    } catch {
+      configStatuses.push({ path: rel, status: "ok" });
+    } catch (e) {
       corrupt = true;
       configStatuses.push({ path: rel, status: "corrupt" });
     }

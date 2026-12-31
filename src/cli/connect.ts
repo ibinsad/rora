@@ -42,7 +42,7 @@ export function generateAgentConnectConfig(
 ): AgentConnectConfig {
   const baseUrl = (options.baseUrl ?? "http://127.0.0.1:4000").replace(/\/+$/, "");
   const openaiBaseUrl = `${baseUrl}/v1`;
-  const model = options.model ?? "rora-auto";
+  const model = options.model ?? "rora:auto";
   const apiKey = options.apiKey ?? "rora-local";
 
   let env: Record<string, string>;
@@ -145,7 +145,7 @@ export function runConnect(
       console.log(JSON.stringify(listPayload, null, 2));
     } else {
       console.log(`Supported agents: ${SUPPORTED_AGENTS.join(", ")}`);
-      console.log("Usage: bun run connect <agent> [--url http://127.0.0.1:4000] [--model rora-auto] [--json]");
+      console.log("Usage: bun run connect <agent> [--url http://127.0.0.1:4000] [--model rora:auto] [--json]");
     }
     return listPayload;
   }
