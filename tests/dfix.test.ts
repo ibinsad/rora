@@ -145,3 +145,18 @@ test("ACL: reject cross-domain and partial account matches before grant", () => 
     expect(existsSync(join(dir, "probe"))).toBe(false);
   }
 }));
+
+test("SSE: oversize frame after the first valid frame is rejected and upstream cancelled", async () => {
+  for (const translate of [openAiSseToAnthropicSse, openAiSseToResponsesSse]) {
+    let cancelled = false;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: {\"ok\":true}\n\n"));
+        controller.enqueue(new Uint8Array(64 * 1024 + 1).fill(65));
+      },
+      cancel() { cancelled = true; },
+    });
+    await expect(new Response(translate(source, "probe")).text()).rejects.toThrow("64 KiB");
+    expect(cancelled).toBe(true);
+  }
+});

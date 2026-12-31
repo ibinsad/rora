@@ -209,3 +209,39 @@ describe("OmniRoute poller opt-in", () => {
     expect(fetchCalls).toBe(2);
   });
 });
+
+describe("ModelInventory poller C6b: {} preserves cache, {\"data\":[]} clears", () => {
+  test("200 {} keeps previous cache with warning; empty array clears; recovery works", async () => {
+    const dir = tempDir();
+    let payload: unknown;
+    const inv = new ModelInventory({
+      dataDir: dir,
+      omnirouteUrl: "http://omni.test",
+      lmStudioBaseUrl: "http://127.0.0.1:1",
+      env: {},
+      timeoutMs: 200,
+      fetchImpl: (async () => new Response(JSON.stringify(payload), { status: 200 })) as unknown as typeof fetch,
+    });
+    const warns: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (msg?: unknown) => { warns.push(String(msg)); };
+    try {
+      payload = { data: [{ id: "qwen3.6-27b", metadata: { provider: "lmstudio", free: true } }] };
+      await inv.poll();
+      expect((await inv.scan()).omniroute.length).toBe(1);
+      payload = {};
+      await inv.poll();
+      expect((await inv.scan()).omniroute.length).toBe(1); // preserved
+      payload = { data: [] };
+      await inv.poll();
+      expect((await inv.scan()).omniroute.length).toBe(0); // cleared
+      payload = { data: [{ id: "qwen3.6-27b", metadata: { provider: "lmstudio", free: true } }] };
+      await inv.poll();
+      expect((await inv.scan()).omniroute.length).toBe(1); // recovery
+      expect(warns.some((w) => w.includes("omniroute poll"))).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+      await inv.stop();
+    }
+  });
+});

@@ -57,3 +57,66 @@ describe("Bifrost adapter", () => {
 afterAll(() => {
   if (savedUrl !== undefined) process.env.BIFROST_URL = savedUrl;
 });
+
+describe("Bifrost adapter C6a: chaos bodies and abort", () => {
+  test("upstream {} and {\"tools\":\"invalid\"} degrade to empty list without TypeError", async () => {
+    let body = "{}";
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response(body, { headers: { "content-type": "application/json" } });
+      },
+    });
+    process.env.BIFROST_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const adapter = new BifrostAdapter();
+      body = "{}";
+      expect(await adapter.listTools()).toEqual([]);
+      body = JSON.stringify({ tools: "invalid" });
+      expect(await adapter.listTools()).toEqual([]);
+      expect(await adapter.filterTools("anything")).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("hanging upstream: internal 200ms timeout aborts fetch and rejects", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise(() => {});
+        return new Response("{}");
+      },
+    });
+    process.env.BIFROST_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const adapter = new BifrostAdapter();
+      const t0 = Date.now();
+      await expect(adapter.listTools()).rejects.toThrow();
+      expect(Date.now() - t0).toBeLessThan(2000);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("external signal: abort rejects listTools and signal.aborted === true", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise(() => {});
+        return new Response("{}");
+      },
+    });
+    process.env.BIFROST_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const adapter = new BifrostAdapter();
+      const ac = new AbortController();
+      const pending = adapter.listTools(ac.signal);
+      setTimeout(() => ac.abort(), 50);
+      await expect(pending).rejects.toThrow();
+      expect(ac.signal.aborted).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
