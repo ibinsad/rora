@@ -100,8 +100,12 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   const toolItemIdById = new Map<string, string>();
   let textAcc = "";
   let reasoningAcc = "";
-  const toolNameById = new Map<string, string>();
-  const toolArgsById = new Map<string, string>();
+  // C3a: tool_call fragments arrive split across chunks (name split, id only on
+  // the first chunk, arguments split without id). Accumulate per stream index.
+  interface FnAcc { id?: string; name: string; args: string; started: boolean }
+  const fnAccByKey = new Map<number | string, FnAcc>();
+  let lastFnIndex = -1;
+  let openFnAcc: FnAcc | null = null;
 
   const out: Uint8Array[] = [];
 
@@ -126,8 +130,9 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   const closeItem = () => {
     if (openKind === null) return;
     if (openKind === "function") {
-      const callId = [...toolItemIdById.keys()].length > 0 ? [...toolItemIdById.keys()].at(-1)! : "";
-      emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "function_call", call_id: callId, name: toolNameById.get(callId) ?? "", arguments: toolArgsById.get(callId) ?? "" } });
+      const acc = openFnAcc;
+      const callId = acc?.id ?? "call_1";
+      emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "function_call", call_id: callId, name: acc?.name ?? "", arguments: acc?.args ?? "" } });
     } else if (openKind === "message") {
       emit("response.output_item.done", { type: "response.output_item.done", response_id: responseId, output_index: outputIndex, item: { type: "message", role: "assistant", content: [{ type: "output_text", text: textAcc }] } });
     } else if (openKind === "reasoning") {
@@ -195,7 +200,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
             return;
           }
           try {
-            const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
+            const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
             startResponse();
             if (delta.choices && delta.choices[0] && delta.choices[0].usage) {
               upstreamUsage = {
@@ -220,18 +225,26 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
             if (Array.isArray(tcs)) {
               for (const call of tcs) {
                 const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
-                if (id !== undefined && !toolIndexById.has(id)) {
-                  openItem("function", id);
-                  toolIndexById.set(id, outputIndex);
-                  if (typeof call.function?.name === "string") toolNameById.set(id, call.function.name);
-                  toolArgsById.set(id, "");
-                } else if (id === undefined && openKind !== "function") {
-                  openItem("function");
+                const key = typeof call.index === "number" ? call.index : (id ?? lastFnIndex);
+                let acc = fnAccByKey.get(key);
+                if (!acc) {
+                  acc = { id, name: "", args: "", started: false };
+                  fnAccByKey.set(key, acc);
+                  if (typeof key === "number") lastFnIndex = key;
                 }
+                if (id !== undefined && acc.id === undefined) acc.id = id;
+                const nm = call.function?.name;
+                if (typeof nm === "string") acc.name += nm;
                 const args = call.function?.arguments;
-                if (typeof args === "string" && args.length > 0 && id !== undefined) {
-                  toolArgsById.set(id, (toolArgsById.get(id) ?? "") + args);
-                  emit("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", response_id: responseId, output_index: toolIndexById.get(id) ?? outputIndex, item_id: toolItemIdById.get(id) ?? "fc_1", delta: args });
+                if (typeof args === "string" && args.length > 0) {
+                  acc.args += args;
+                  if (!acc.started) {
+                    openItem("function", acc.id);
+                    acc.started = true;
+                    openFnAcc = acc;
+                    if (acc.id !== undefined) toolIndexById.set(acc.id, outputIndex);
+                  }
+                  emit("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", response_id: responseId, output_index: toolIndexById.get(acc.id ?? "") ?? outputIndex, item_id: toolItemIdById.get(acc.id ?? "") ?? "fc_1", delta: args });
                 }
               }
             }

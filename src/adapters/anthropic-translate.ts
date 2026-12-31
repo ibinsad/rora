@@ -152,6 +152,11 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
   let openIndex = -1;
   let blockSeq = 0;
   const toolIndexById = new Map<string, number>();
+  // C3a: tool_call fragments arrive split across chunks (name split, id only on
+  // the first chunk, arguments split without id). Accumulate per stream index.
+  interface ToolAcc { id?: string; name: string; args: string; started: boolean; blockIndex: number }
+  const toolAccByIndex = new Map<number | string, ToolAcc>();
+  let lastToolIndex = -1;
   const out: Uint8Array[] = [];
   const emit = (name: string, data: unknown) => {
     out.push(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
@@ -234,15 +239,26 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
             if (Array.isArray(tcs)) {
               for (const call of tcs) {
                 const id = typeof call.id === "string" && call.id.length > 0 ? call.id : undefined;
-                if (id !== undefined && !toolIndexById.has(id)) {
-                  openBlock("tool", id, typeof call.function?.name === "string" ? call.function.name : undefined);
-                  toolIndexById.set(id, openIndex);
-                } else if (id === undefined && openKind !== "tool") {
-                  openBlock("tool");
+                const key = typeof call.index === "number" ? call.index : (id ?? lastToolIndex);
+                let acc = toolAccByIndex.get(key);
+                if (!acc) {
+                  acc = { id, name: "", args: "", started: false, blockIndex: -1 };
+                  toolAccByIndex.set(key, acc);
+                  if (typeof key === "number") lastToolIndex = key;
                 }
+                if (id !== undefined && acc.id === undefined) acc.id = id;
+                const nm = call.function?.name;
+                if (typeof nm === "string") acc.name += nm;
                 const args = call.function?.arguments;
                 if (typeof args === "string" && args.length > 0) {
-                  emit("content_block_delta", { type: "content_block_delta", index: toolIndexById.get(id ?? "") ?? openIndex, delta: { type: "input_json_delta", partial_json: args } });
+                  acc.args += args;
+                  if (!acc.started) {
+                    openBlock("tool", acc.id, acc.name);
+                    acc.started = true;
+                    acc.blockIndex = openIndex;
+                    if (acc.id !== undefined) toolIndexById.set(acc.id, openIndex);
+                  }
+                  emit("content_block_delta", { type: "content_block_delta", index: acc.blockIndex, delta: { type: "input_json_delta", partial_json: args } });
                 }
               }
             }
