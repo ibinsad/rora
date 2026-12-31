@@ -100,4 +100,4 @@ bun run up -- --docker --profile routers
 
 ## Release Notes (v0.9.0)
 
-See `%TEMP%\rora-v090-release-notes.md` (scratch copy) — published release notes at https://github.com/ibinsad/rora/releases/tag/v0.9.0.
+Release notes: https://github.com/ibinsad/rora/releases/tag/v0.9.0
