@@ -556,14 +556,22 @@ export function createApp(deps: AppDeps = {}) {
   app.post("/v1/plan", async (c) => {
     const t0 = performance.now();
     let body: PlanRequest;
-    let raw: Record<string, unknown>;
+    let raw: Record<string, unknown> = {};
     try {
       raw = (await c.req.json()) as Record<string, unknown>;
       if (typeof raw?.prompt !== "string") throw new Error("missing prompt");
       const flags = z.object({ local_only: z.boolean().optional(), privacy: z.enum(["local_only", "redact", "passthrough", "zdr"]).optional() }).parse(raw);
       body = { ...(raw as unknown as PlanRequest), local_only: flags.local_only || flags.privacy === "local_only" };
-    } catch {
-      return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
+    } catch (e) {
+      const detail =
+        e instanceof z.ZodError
+          ? `invalid value for field '${(e.issues[0]?.path[0] as string | undefined) ?? "unknown"}': ${(e.issues[0]?.message as string | undefined) ?? "invalid"}`
+          : raw === undefined
+            ? "expected JSON object with string field 'prompt'"
+            : typeof (raw as Record<string, unknown>)?.prompt !== "string"
+              ? "expected string field 'prompt'"
+              : "malformed JSON";
+      return c.json({ error: "invalid_body", detail }, 400);
     }
 
     // Commit 12: peek mode (query param or body flag) — zero side-effect: no
@@ -615,6 +623,12 @@ export function createApp(deps: AppDeps = {}) {
         vramEstimate,
         effectiveEffort: plan.path === "fast" ? "low" : plan.path === "medium" ? "medium" : "high",
         rejectionReasons: reasons,
+        metadata: {
+          requestedModel: typeof raw?.model === "string" && raw?.model !== undefined ? raw.model : null,
+          requestedEffort: typeof raw?.reasoning_effort === "string" && raw?.reasoning_effort !== undefined ? raw.reasoning_effort : null,
+          estimatedModel: plan.target?.model ?? null,
+          estimatedEffort: plan.path === "fast" ? "low" : plan.path === "medium" ? "medium" : "high",
+        },
       });
     }
 
