@@ -59,6 +59,20 @@ describe("guard path blocks", () => {
     expect(() => g.assertPathAllowed("file.txt")).toThrow(/path_case_alias/);
   });
 
+  test("rejects directory and nested file aliases before early returns", () => {
+    const g = setup({ "SubDir/File.txt": "x" });
+    for (const path of ["subdir", "subdir/new.txt", "SubDir/file.txt"]) {
+      expect(() => g.assertPathAllowed(path)).toThrow(/path_case_alias/);
+    }
+  });
+
+  test("accepts exact casing for existing and new files", () => {
+    const g = setup({ "SubDir/File.txt": "x" });
+    for (const path of ["SubDir/File.txt", "SubDir/new.txt"]) {
+      expect(g.assertPathAllowed(path)).toBe(join(root, path));
+    }
+  });
+
   test("new file under existing ancestor resolves inside root", () => {
     const g = setup({ "src/a.txt": "x" });
     expect(g.assertPathAllowed("src/new.txt")).toBe(join(root, "src/new.txt"));

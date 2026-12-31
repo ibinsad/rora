@@ -97,7 +97,13 @@ export function resolveGuarded(root: string, relPath: string): string {
     const seg = segments[i];
     const candidate = join(cur, seg);
     const last = i === segments.length - 1;
-    if (existsSync(candidate)) {
+    // Check each component before descending or accepting a new leaf.
+    const siblings = readdirSync(cur);
+    const folded = seg.toLowerCase();
+    if (siblings.some((e) => e !== seg && e.toLowerCase() === folded)) {
+      throw new GuardError("case-insensitive alias ambiguity", "path_case_alias");
+    }
+    if (siblings.includes(seg) || existsSync(candidate)) {
       const st = lstatSync(candidate);
       if (st.isSymbolicLink()) throw new GuardError("symlink denied", "path_symlink");
       if (st.isDirectory()) {
@@ -112,10 +118,6 @@ export function resolveGuarded(root: string, relPath: string): string {
       if (!anc.startsWith(rootReal)) throw new GuardError("ancestor outside root", "path_ancestor");
       return candidate;
     }
-    // Case-insensitive alias ambiguity against siblings.
-    const siblings = readdirSync(cur);
-    const clash = siblings.find((e) => e !== seg && e.toLowerCase() === seg.toLowerCase());
-    if (clash) throw new GuardError("case-insensitive alias ambiguity", "path_case_alias");
     if (last) {
       const real = realpathSync(candidate);
       if (!real.startsWith(rootReal)) throw new GuardError("target outside root", "path_outside");
