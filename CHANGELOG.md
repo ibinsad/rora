@@ -1,3 +1,11 @@
+## [0.9.1] - 2026-12-31
+
+### Added
+- CLI `--version`/`-v` prints the package version.
+
+### Changed
+- Version bumped to `0.9.1`; `GET /health` reports the package version.
+
 ## [0.9.0] - 2026-12-30
 
 ### Added

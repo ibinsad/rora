@@ -78,6 +78,11 @@ export function formatDoctor(report: DoctorReport): string {
 
 async function main(argv: string[]) {
   const cmd = argv[2];
+  if (argv.includes("--version") || argv.includes("-v")) {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as { version: string };
+    console.log(`rora ${pkg.version}`);
+    process.exit(0);
+  }
   if (cmd === "doctor") {
     const opts: DoctorOptions = {};
     for (let i = 2; i < argv.length; i++) {
