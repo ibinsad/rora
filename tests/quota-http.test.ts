@@ -34,6 +34,10 @@ test("HTTP: quota and counters opt in; peek is free and Responses delegates once
         expect(res.status).toBe(enabled ? 429 : 200);
         expect(calls - before).toBe(enabled ? 1 : 2);
         const snapshot = await telemetry();
+        if (!enabled) expect(snapshot.lifecycle).toBeUndefined();
+        else expect(snapshot.lifecycle).toMatchObject({ active_leases: 0, waiting: 0, open_streams: 0,
+          pending_reservations: 0, unreconciled_reservations: 0, oldest_request_ms: 0,
+          lease_expirations: 0, duplicate_finalizations: 0 });
         if (enabled) {
           expect(await res.json()).toMatchObject({ error: { code: "quota_guard_blocked" } });
           expect(snapshot.inferences).toMatchObject({ client_requests: 2, upstream_attempts: 1, completed: 1,

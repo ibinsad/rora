@@ -351,6 +351,20 @@ export function createApp(deps: AppDeps = {}) {
   const app = new Hono();
   const maxInFlight = Math.max(0, Math.floor(deps.maxInFlightTotal ?? 64));
   let inFlight = 0;
+  const activeRequests = new Map<string, number>();
+  let openStreams = 0, pendingReservations = 0, duplicateFinalizations = 0;
+  const lifecycleSnapshot = () => {
+    const now = performance.now();
+    let oldest = now;
+    for (const start of activeRequests.values()) oldest = Math.min(oldest, start);
+    return {
+      active_leases: t1Guard.inFlight(), waiting: t1Guard.waiting(), open_streams: openStreams,
+      pending_reservations: pendingReservations,
+      unreconciled_reservations: Math.max(0, (quota?.openReservations() ?? 0) - pendingReservations),
+      oldest_request_ms: Math.floor(now - oldest), lease_expirations: t1Guard.expirations(),
+      duplicate_finalizations: duplicateFinalizations,
+    };
+  };
   const breakers = new Map<string, CircuitBreaker>();
 
   const director = deps.director ?? new LocalDirectorSupervisor((process.env.DIRECTOR_MODE ?? "learning") as DirectorMode);
@@ -464,7 +478,7 @@ export function createApp(deps: AppDeps = {}) {
     providers: { breakers: [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state, failures: cb.failureCount() })) },
     routing: { live: liveCounters.routing(), ewma: ewmaScorer.entries(), t1: t1Guard.snapshot() },
     costs: liveCounters.costs(),
-    ...(metrics ? { inferences: liveCounters.inferenceSnapshot() } : {}),
+    ...(metrics ? { inferences: liveCounters.inferenceSnapshot(), lifecycle: lifecycleSnapshot() } : {}),
     ...(quota ? { quota: quotaSnapshot() } : {}),
   });
 
@@ -861,17 +875,25 @@ export function createApp(deps: AppDeps = {}) {
     // One fixed admission charge per logical inference, shared across attempts.
     let reservation: string | undefined;
     let streaming = false;
-    const settle = (success: boolean) => {
+    let finished = false;
+    const finishRequest = (success: boolean) => {
+      if (finished) { duplicateFinalizations++; return; }
+      finished = true;
+      if (activeRequests.delete(traceId)) inFlight--;
+      if (streaming) openStreams--;
       if (!quota || !reservation) return;
-      if (success) quota.consume(reservation, unit);
-      else quota.release(reservation);
+      const id = reservation;
       reservation = undefined;
+      pendingReservations--;
+      if (success) quota.consume(id, unit);
+      else quota.release(id);
     };
     const beforeDispatch = (provider: string, profile: string | null) => {
       if (quota && !reservation) {
         const id = crypto.randomUUID();
         if (!quota.reserve(id, "global", unit, limits).allowed) throw new Error("dispatch_revalidation:quota_guard_blocked");
         reservation = id;
+        pendingReservations++;
       }
       if (metrics) {
         liveCounters.recordUpstreamAttempt();
@@ -1060,21 +1082,8 @@ export function createApp(deps: AppDeps = {}) {
       return c.json({ error: { type: "upstream_error", code: "server_overloaded", message: "Server overloaded" } }, 503, { "Retry-After": "1" });
     }
     inFlight++;
-    let released = false;
-    let vramReservationId: string | null = null;
-    const releaseVram = () => {
-      if (vramReservationId !== null) gpuGuard?.release(vramReservationId);
-      vramReservationId = null;
-    };
-    const releaseSlot = () => {
-      releaseVram();
-      if (released) return;
-      released = true;
-      inFlight--;
-    };
-    let streamOwnsSlot = false;
-    let t1Lease: T1Lease | null = null;
-    try {
+    activeRequests.set(traceId, t0);
+    { // Dispatch has its own budget and normalized profile.
 
     if (plan.privacy === "local_only" || body.local_only) {
       const localUpstream = (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim();
@@ -1365,7 +1374,7 @@ export function createApp(deps: AppDeps = {}) {
       capabilities: capList(selectedProfile?.target.capabilities),
       cascadeOnly: false,
     };
-    const revalidateDispatch = (target: typeof first) => {
+    const revalidateDispatch = (target: typeof first, hasVram: boolean) => {
       if (!unifiedResolver) return;
       c.req.raw.signal.throwIfAborted();
       if (rateCooldown.remainingMs(target.engine.name) > 0) throw new Error("dispatch_revalidation:cooldown_429");
@@ -1377,7 +1386,7 @@ export function createApp(deps: AppDeps = {}) {
       const blocked = state === "IDLE" && bytes !== "unknown" && !gpuGuard.checkCapacity(bytes).ok;
       const query = { ...dispatchProfileQuery, nowMs: Date.now() };
       // Capacity was already reserved for this attempt; don't count it twice.
-      const candidates = profileSnapshot(plan, gpuModel, state, blocked && vramReservationId === null, privateRequest, query.nowMs);
+      const candidates = profileSnapshot(plan, gpuModel, state, blocked && !hasVram, privateRequest, query.nowMs);
       const outcome = selectTarget(query, candidates);
       if (outcome.kind !== "selected" || !outcome.available.some(candidate => candidate.id === target.model && `T${candidate.tier}` === target.tier
         && physicalProfileProvider(candidate, privateRequest) === target.provider)) throw new Error("dispatch_revalidation:target_unavailable");
@@ -1492,41 +1501,57 @@ export function createApp(deps: AppDeps = {}) {
       // per request) must keep observing the real upstream status.
       const cooldownRemainingMs = rateCooldown.remainingMs(engine.name);
       if (cooldownRemainingMs > 0 && (cascadeFromIndex >= 0 || hasTransportFallback)) continue;
-      if (tier === "T1" && t1QueueEnabled) {
-        const admission = await t1Guard.acquireQueued(c.req.raw.signal);
-        if (typeof admission !== "string") t1Lease = admission;
-        if (admission === "aborted" || c.req.raw.signal.aborted) {
-          receipts.finish?.("retry");
-          return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
-        }
-        if (typeof admission === "string") {
-          if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
-          receipts.finish?.("retry");
-          c.header("Retry-After", "2");
-          const code = `t1_queue_${admission}`;
-          return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
-        }
-        if (e4ExpectedGeneration !== undefined && e4ExpectedGeneration !== activeContract().generation) {
-          receipts.finish?.("retry");
-          return c.json({error:{code:"generation_conflict"}},409);
-        }
-      } else if (tier === "T1") {
-        t1Lease = t1Guard.tryAcquire();
-        if (!t1Lease) {
-          if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
-          c.header("Retry-After", "2");
-          const code = localOnlyRequest || gpuOnlyProfile ? "local_only_t1_busy" : "t1_busy";
-          receipts.finish?.("retry");
-          return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
-        }
-      }
-      const abort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
-      let pending: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let transferred = false;
-      const upstream = new AbortController();
+      // Each iteration owns its admission, transport and local resources until transfer.
+      let t1Lease: T1Lease | null = null;
+      let vramReservationId: string | null = null;
+      let transferred = false, attemptFinished = false;
+      let attemptSignal: AbortSignal | undefined;
+      let dispose: (() => void) | undefined;
+      const legCleanup = new Map<HedgeLeg, (reason?: unknown) => void>();
       let preTtftExpired = false;
+      const finishAttempt = () => {
+        if (attemptFinished) { duplicateFinalizations++; return; }
+        attemptFinished = true;
+        try {
+          if (!transferred) for (const cancel of legCleanup.values()) cancel();
+          dispose?.();
+          if (vramReservationId !== null) gpuGuard.release(vramReservationId);
+        } finally {
+          t1Lease?.release();
+        }
+      };
       try {
+        if (tier === "T1" && t1QueueEnabled) {
+          const admission = await t1Guard.acquireQueued(c.req.raw.signal);
+          if (typeof admission !== "string") t1Lease = admission;
+          if (admission === "aborted" || c.req.raw.signal.aborted) {
+            receipts.finish?.("retry");
+            return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+          }
+          if (typeof admission === "string") {
+            if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+            receipts.finish?.("retry");
+            c.header("Retry-After", "2");
+            const code = `t1_queue_${admission}`;
+            return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
+          }
+          if (e4ExpectedGeneration !== undefined && e4ExpectedGeneration !== activeContract().generation) {
+            receipts.finish?.("retry");
+            return c.json({error:{code:"generation_conflict"}},409);
+          }
+        } else if (tier === "T1") {
+          t1Lease = t1Guard.tryAcquire();
+          if (!t1Lease) {
+            if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+            c.header("Retry-After", "2");
+            const code = localOnlyRequest || gpuOnlyProfile ? "local_only_t1_busy" : "t1_busy";
+            receipts.finish?.("retry");
+            return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
+          }
+        }
+        const abort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
+        attemptSignal = abort.signal;
+        dispose = () => abort.dispose();
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
         const upstreamReq = { ...(legacyJson ? generation : payload), model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
         if (explain) {
@@ -1567,11 +1592,17 @@ export function createApp(deps: AppDeps = {}) {
           }
           const upstream = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
-          const cleanup = () => {
+          let cleaned = false;
+          const cleanup = (reason?: unknown) => {
+            if (cleaned) return;
+            cleaned = true;
             clearTimeout(timer);
             upstream.abort();
-            void legStates.get(leg)?.reader?.cancel().catch(() => {});
+            const state = legStates.get(leg);
+            if (state?.reader) void state.reader.cancel(reason).catch(() => {});
+            else if (state) state.cancelled = true;
           };
+          legCleanup.set(leg, cleanup);
           try {
           const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
           const upstreamReq = { ...(legacyJson ? generation : payload), model: resolvedModel, messages, ...(privateRequest ? { loopbackOnly: true } : {}) };
@@ -1590,7 +1621,7 @@ export function createApp(deps: AppDeps = {}) {
           const signal = AbortSignal.any([abort.signal, upstream.signal]);
           legStates.set(leg, { upstream });
           const sentAt = performance.now();
-          revalidateDispatch(target);
+          revalidateDispatch(target, vramReservationId !== null);
           beforeDispatch(providerLabel, selectedProfile?.id ?? null);
           const up = await engine.chatStream(upstreamReq, signal);
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
@@ -1659,30 +1690,23 @@ export function createApp(deps: AppDeps = {}) {
           streamHeaders["X-Rora-Tier"] = localOnlyRequest ? "T1" : tier;
           streamHeaders["X-Rora-Effort"] = appliedEffort;
         }
-        const lease = t1Lease;
         let index = 0, closed = false;
 
         const events = new ToolEvents();
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let idle: ReturnType<typeof setTimeout> | undefined;
         function finish(cancel = false, reason?: unknown, clientCancelled = false) {
-          if (closed) return;
+          if (closed) { duplicateFinalizations++; return; }
           closed = true;
           clearTimeout(idle);
           signal.removeEventListener("abort", onAbort);
-          abort.dispose();
-          lease?.release();
-          releaseSlot();
           const completed = !cancel || reason === TRANSLATED_DONE;
-          settle(completed);
+          if (cancel) cleanup(reason);
+          try { finishAttempt(); } finally { finishRequest(completed); }
           if (metrics) {
             if (completed) liveCounters.recordCompleted();
             else if (clientCancelled || c.req.raw.signal.aborted) liveCounters.recordCancelled();
             else liveCounters.recordFailed();
-          }
-          if (cancel) {
-            upstream.abort();
-            void reader.cancel(reason).catch(() => {});
           }
         }
         function onAbort() {
@@ -1757,8 +1781,7 @@ export function createApp(deps: AppDeps = {}) {
         const response = new Response(stream, { status: 200, headers: streamHeaders });
         transferred = true;
         streaming = true;
-        streamOwnsSlot = true;
-        t1Lease = null;
+        openStreams++;
         return response;
         };
         return commit;
@@ -1791,7 +1814,7 @@ export function createApp(deps: AppDeps = {}) {
                   getBreaker(target.engine.name).cancelProbe();
                   if (optimizations.ewma_scorer) ewmaScorer.record({target:target.provider,version:target.model,censored:true});
                 }
-                if (state) { state.upstream.abort(); if (state.reader) void state.reader.cancel().catch(() => {}); else state.cancelled = true; }
+                legCleanup.get(leg)?.();
               },
               onFailure: (leg, error) => {
                 if (!legStates.has(leg)) return;
@@ -1814,17 +1837,17 @@ export function createApp(deps: AppDeps = {}) {
           response.headers.set("X-Rora-Hedged", "0");
           return response;
         }
-      const meteredChat = async (target: ChatEngine) => {
+      const meteredChat = async (target: ChatEngine, signal: AbortSignal) => {
         let metered = false;
-        revalidateDispatch(target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name });
+        revalidateDispatch(target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name }, vramReservationId !== null && !attemptFinished);
         beforeDispatch(target.name, selectedProfile?.id ?? null);
-        const result = await target.chat(upstreamReq, abort.signal, n => { metered = true; chargeBytes(n); });
-        abort.signal.throwIfAborted();
+        const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); });
+        signal.throwIfAborted();
         // In-process engines may return objects without a transport reader.
         if (!metered) chargeBytes(Buffer.byteLength(JSON.stringify(result)));
         return result;
       };
-      const completion = await meteredChat(engine);
+      const completion = await meteredChat(engine, abort.signal);
       const pricing = profileContract?.pricing;
       const attemptCostUsd = estimateCostUsd(completion, pricing);
       if (attemptCostUsd !== null) {
@@ -1849,7 +1872,11 @@ export function createApp(deps: AppDeps = {}) {
             if (fallback.name === engine.name) throw new Error("dispatch_budget:target_reused");
             const denial = budget.spendAttempt(targetIdentity(fallback.name, fallback.name, resolvedModel));
             if (denial !== null) throw new Error(`dispatch_budget:${denial}`);
-            const retry = await meteredChat(fallback);
+            // The verifier retry has a distinct transport but shares the request budget.
+            finishAttempt();
+            const retryAbort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
+            attemptSignal = retryAbort.signal;
+            const retry = await meteredChat(fallback, retryAbort.signal).finally(() => retryAbort.dispose());
             const retryCost = estimateCostUsd(retry, pricing);
             if (retryCost !== null) {
               budget.addCost(retryCost);
@@ -1931,8 +1958,7 @@ export function createApp(deps: AppDeps = {}) {
       emitProfileDiagnostics(c, selectedProfile, resolvedModel, false, outFinal, pricing, cascadeDiscardedCostUsd);
       return c.json(explain ? { ...outFinal, rora_plan: plan } : outFinal);
       } catch (e) {
-        upstream.abort();
-        if (pending) void pending.cancel().catch(() => {});
+        if (transferred) throw e;
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
@@ -1953,7 +1979,7 @@ export function createApp(deps: AppDeps = {}) {
           receipts.finish?.("ambiguous");
           return c.json({ error: { code: "bytes_cap", message: "Shared upstream byte limit exceeded" } }, 503);
         }
-        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : (!body.stream && isFailoverEligibleError(e)) || preTtftExpired || abort.signal.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg) || !!pending;
+        const retry = status ? (body.stream ? [408,429,500,502,503,504].includes(status) : status === 408 || status === 429 || status >= 500) : (!body.stream && isFailoverEligibleError(e)) || preTtftExpired || attemptSignal?.aborted || /pre_ttft|timeout|abort|network|fetch|socket|ECONN/i.test(msg);
         // v0.6.1: record the in-memory 429 cooldown before any continue/return,
         // reading the Retry-After header preserved by the adapter. 429 stays
         // excluded from circuit-breaker failures (Blocco 6A contract below).
@@ -1973,25 +1999,16 @@ export function createApp(deps: AppDeps = {}) {
             c.header("Retry-After", e.retryAfter);
           }
         }
-        else if (abort.signal.aborted || msg.includes("timed out")) { finalStatus = 504; code = "upstream_timeout"; }
+        else if (attemptSignal?.aborted || msg.includes("timed out")) { finalStatus = 504; code = "upstream_timeout"; }
         else if (preTtftExpired || /pre_ttft/.test(msg)) { finalStatus = 503; code = "upstream_error"; }
         else { finalStatus = 502; code = "upstream_unavailable"; }
         return c.json({ error: { message: msg || "Upstream unavailable", type: "upstream_error", code } }, finalStatus as ContentfulStatusCode);
       } finally {
-        clearTimeout(timer);
-        if (!transferred) {
-          abort.dispose();
-          releaseVram();
-          t1Lease?.release();
-          t1Lease = null;
-        }
+        if (!transferred && !attemptFinished) finishAttempt();
       }
     }
     if (cascadeFromIndex >= 0) return cascadeExhausted();
     return c.json({error:{message:"No upstream"}}, 503);
-    } finally {
-      t1Lease?.release();
-      if (!streamOwnsSlot) releaseSlot();
     }
     };
     let opOutcomeStatus: "done" | "failed" = "failed";
@@ -2002,7 +2019,7 @@ export function createApp(deps: AppDeps = {}) {
       opOutcomeStatus = response.ok ? "done" : "failed";
       opHttpStatus = response.status;
     } finally {
-      if (!streaming) settle(opOutcomeStatus === "done");
+      if (!streaming) finishRequest(opOutcomeStatus === "done");
       // Guaranteed transition out of in-flight, even on unexpected throws.
       if (e4OpRegistered) opRegistry.finish(e4OpId!, opOutcomeStatus, opHttpStatus);
     }

@@ -55,6 +55,10 @@ export class T1ConcurrencyGuard {
     return this.active >= this.maxConcurrent;
   }
 
+  private expiredCount = 0;
+  waiting(): number { return this.queue.length; }
+  expirations(): number { return this.expiredCount; }
+
   snapshot(): T1GuardSnapshot {
     return { inFlight: this.active, maxConcurrent: this.maxConcurrent, saturated: this.isSaturated() };
   }
@@ -98,7 +102,10 @@ export class T1ConcurrencyGuard {
       }
       this.active = Math.max(0, this.active - 1);
       while (!this.isSaturated() && this.queue.length) this.queue[0]!();
-      if (expired) this.onLeaseExpired?.();
+      if (expired) {
+        this.expiredCount++;
+        this.onLeaseExpired?.();
+      }
     };
     if (watchdog && this.leaseTtlMs > 0) {
       timer = setTimeout(() => releaseOnce(true), this.leaseTtlMs);

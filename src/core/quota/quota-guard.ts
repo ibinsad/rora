@@ -181,6 +181,12 @@ export class QuotaGuard {
     }
   }
 
+  openReservations(): number {
+    // Daily and weekly rows represent one logical reservation.
+    const row = this.db.query("SELECT COUNT(DISTINCT op_id) AS n FROM quota_reservations").get() as { n: number };
+    return row.n;
+  }
+
   peek(_profile: string, limits?: QuotaLimits): QuotaSnapshot {
     const now = Date.now();
     const dailyRow = this.db

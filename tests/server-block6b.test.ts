@@ -5,6 +5,7 @@ import { GpuGuard } from "../src/core/3-router/gpu-guard";
 import { T1ConcurrencyGuard } from "../src/core/3-router/t1-concurrency";
 
 const env = {
+  RORA_INFERENCE_METRICS: "true",
   RORA_AUTH_REQUIRED: "false", SEMANTIC_ROUTER_URL: "", RORA_CLOUD_FALLBACK: "false",
   OLLAMA_URL: "http://127.0.0.1:12301", RORA_CLOUD_FALLBACK_ORDER: "openai",
   OPENAI_BASE_URL: "http://127.0.0.1:12302", OPENAI_MODEL: "mock:free", OPENAI_API_KEY: "test-only",
@@ -63,11 +64,13 @@ function source(...chunks: string[]) {
 
 for (const fallback of [false, true]) {
   test(`pre-TTFT limit cancels upstream, fallback=${fallback}`, async () => {
-    const { post, idle, t1 } = fixture();
+    const { post, idle, t1, app } = fixture();
     process.env.RORA_CLOUD_FALLBACK = String(fallback);
     const first = source(":" + "x".repeat(55), "x".repeat(42) + "\n\n" + frame);
     const slots: number[] = [];
+    const admissions: number[] = [];
     using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      admissions.push(app.inFlightTotal());
       slots.push(t1.inFlight());
       return slots.length === 1 ? first.respond(init?.signal) : new Response(frame + done);
     });
@@ -75,6 +78,7 @@ for (const fallback of [false, true]) {
     expect(first.stats.signal?.aborted).toBe(true);
     expect(first.stats.cancels).toBe(1);
     expect(slots).toEqual(fallback ? [1, 0] : [1]);
+    expect(admissions).toEqual(fallback ? [1, 1] : [1]);
     if (fallback) {
       expect(r.status).toBe(200);
       expect(await r.text()).toBe(frame + done);
@@ -113,7 +117,8 @@ test("idle upstream after commit fails without failover", async () => {
 
 for (const abort of [true, false]) {
   test(`slow reader does not prefetch; immediate cleanup on ${abort ? "abort" : "cancel"}`, async () => {
-    const { post, idle, t1 } = fixture();
+    const { post, idle, t1, app } = fixture();
+    const gauges = async () => (await (await app.request("/v1/telemetry")).json()).lifecycle;
     const client = new AbortController();
     const up = source(frame, frame, done);
     using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => up.respond(init?.signal));
@@ -122,8 +127,11 @@ for (const abort of [true, false]) {
     await Bun.sleep(45);
     expect(up.stats.pulls).toBe(1);
     expect(t1.inFlight()).toBe(1);
+    expect(await gauges()).toMatchObject({ active_leases: 1, open_streams: 1 });
+    expect((await gauges()).oldest_request_ms).toBeGreaterThan(0);
     if (abort) client.abort();
     else await reader.cancel();
+    expect(await gauges()).toMatchObject({ active_leases: 0, open_streams: 0, oldest_request_ms: 0 });
     expect(up.stats.signal?.aborted).toBe(true);
     expect(up.stats.cancels).toBe(1);
     expect(up.stats.pulls).toBe(1);
