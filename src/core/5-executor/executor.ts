@@ -103,10 +103,11 @@ export function selectModelForComplexity(
 }
 
 /** Call LM Studio's OpenAI-compatible chat completions endpoint. */
-async function callLMStudio(model: string, prompt: string): Promise<ExecuteResult> {
+async function callLMStudio(model: string, prompt: string, signal?: AbortSignal): Promise<ExecuteResult> {
   const t0 = Date.now();
   try {
     const res = await fetch(`${LMSTUDIO_URL}/chat/completions`, {
+      signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -127,7 +128,7 @@ async function callLMStudio(model: string, prompt: string): Promise<ExecuteResul
 }
 
 /** Call HarnessRouter's UHP /v1/responses endpoint for harness targets. */
-export async function callHarnessRouter(harnessId: string, prompt: string): Promise<ExecuteResult> {
+export async function callHarnessRouter(harnessId: string, prompt: string, signal?: AbortSignal): Promise<ExecuteResult> {
   const t0 = Date.now();
   const hrUrl = harnessRouterUrl();
   const hrKey = readHarnessApiKey() ?? "";
@@ -142,6 +143,7 @@ export async function callHarnessRouter(harnessId: string, prompt: string): Prom
   }
   try {
     const res = await fetch(`${hrUrl}/v1/responses`, {
+      signal,
       method: "POST",
       headers: {
         Authorization: `Bearer ${hrKey}`,
@@ -174,6 +176,7 @@ export async function executePlan(
   plan: ExecutionPlan,
   prompt: string,
   availableModels: string[] = [],
+  signal?: AbortSignal,
 ): Promise<ExecuteResult> {
   const redact = plan.privacy !== "passthrough";
   const executionPrompt = redact ? redactSensitiveText(prompt) : prompt;
@@ -184,7 +187,8 @@ export async function executePlan(
 
   // Harness targets route through HarnessRouter when it is configured and usable.
   if (!redact && plan.target.harness !== "none" && harnessRouterUrl()) {
-    const result = await callHarnessRouter(plan.target.harness, executionPrompt);
+    signal?.throwIfAborted();
+    const result = await callHarnessRouter(plan.target.harness, executionPrompt, signal);
     if (!result.error) return finish(result);
     // HarnessRouter rejected the request (e.g. no provider configured for this harness).
     // Fall through to LM Studio so execution still completes locally.
@@ -199,11 +203,13 @@ export async function executePlan(
   if (!model) {
     return { backend: "error", model_used: "", text: "", ms: 0, error: "No model available (LM Studio unreachable or empty list)" };
   }
-  const result = await callLMStudio(model, executionPrompt);
+  signal?.throwIfAborted();
+  const result = await callLMStudio(model, executionPrompt, signal);
   // If the tier-selected model fails to load (e.g. VRAM contention with an already-loaded
   // model), retry once with the default LM Studio model so execution still completes locally.
   if (result.error && availableModels.length > 0 && model !== availableModels[0]) {
-    const fallback = await callLMStudio(availableModels[0], executionPrompt);
+    signal?.throwIfAborted();
+    const fallback = await callLMStudio(availableModels[0], executionPrompt, signal);
     if (!fallback.error) return finish(fallback);
   }
   return finish(result);

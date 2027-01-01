@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { createApp } from "../src/server";
+import { createApp, startRuntime } from "../src/server";
 import { ollamaEngine } from "../src/adapters/routers/ollama";
 import { GpuGuard } from "../src/core/3-router/gpu-guard";
 import { T1ConcurrencyGuard } from "../src/core/3-router/t1-concurrency";
 
 const env = {
+  RORA_T1_QUEUE_ENABLED: "false",
   RORA_INFERENCE_METRICS: "true",
   RORA_AUTH_REQUIRED: "false", SEMANTIC_ROUTER_URL: "", RORA_CLOUD_FALLBACK: "false",
   OLLAMA_URL: "http://127.0.0.1:12301", RORA_CLOUD_FALLBACK_ORDER: "openai",
@@ -30,7 +31,7 @@ const chat = '/v1/chat/completions';
 const messages = '/v1/messages';
 
 function fixture(limit = 1, leaseTtlMs?: number) {
-  const gpuGuard = new GpuGuard({});
+  const gpuGuard = new GpuGuard({}, async () => "");
   const t1 = new T1ConcurrencyGuard({ maxConcurrentT1: 4, leaseTtlMs });
   const snapshot = gpuGuard.getSnapshot();
   gpuGuard.getSnapshot = () => ({ ...snapshot, state: "IDLE", effectiveState: "IDLE", isStale: false });
@@ -47,14 +48,15 @@ function fixture(limit = 1, leaseTtlMs?: number) {
   return { app, t1, post, idle };
 }
 
-function source(...chunks: string[]) {
+function source(...chunks: (string | null)[]) {
   const stats = { pulls: 0, cancels: 0, signal: undefined as AbortSignal | undefined };
   function respond(signal?: AbortSignal | null) {
     stats.signal = signal ?? undefined;
     return new Response(new ReadableStream<Uint8Array>({
       pull(ctrl) {
         const chunk = chunks[stats.pulls++];
-        if (chunk !== undefined) ctrl.enqueue(new TextEncoder().encode(chunk));
+        if (chunk === null) ctrl.close();
+        else if (chunk !== undefined) ctrl.enqueue(new TextEncoder().encode(chunk));
       },
       cancel() { stats.cancels++; },
     }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
@@ -214,3 +216,99 @@ test("SSE startup rejects invalid units, range and non-integral limits", () => {
     expect(() => createApp()).toThrow(key);
   }
 });
+
+for (const force of [false, true]) {
+  test(`drain with returned stream, queued waiter and repeated signals; force=${force}`, async () => {
+    process.env.RORA_T1_QUEUE_ENABLED = "true";
+    const { app, t1, post, idle } = fixture(5);
+    const up = source(frame, done, null);
+    using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => up.respond(init?.signal));
+    const held = Array.from({ length: 3 }, () => t1.tryAcquire()!);
+    let signals = 0;
+    const runtime = startRuntime(app, { drainMs: force ? 15 : 1000, onSignal: () => signals++ });
+    try {
+      const reader = (await post()).body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      const waiting = post();
+      await Bun.sleep(5);
+      expect(t1.waiting()).toBe(1);
+      process.emit("SIGTERM", "SIGTERM");
+      process.emit("SIGINT", "SIGINT");
+      const stopping = runtime.stop();
+      expect(runtime.stop()).toBe(stopping);
+      expect(signals).toBe(1);
+      expect(t1.waiting()).toBe(0);
+      expect((await waiting).status).toBe(503);
+      expect((await app.request("/ready")).status).toBe(503);
+      expect((await app.request("/health")).status).toBe(200);
+      for (const path of [chat, messages, "/v1/responses", "/v1/execute"]) {
+        const rejected = await post(undefined, path);
+        expect(rejected.status).toBe(503);
+        expect((await rejected.json()).error.code).toBe("server_draining");
+      }
+      for (const lease of held.splice(0)) lease.release();
+      if (!force) {
+        expect(app.inFlightTotal()).toBe(1);
+        while (!(await reader.read()).done) { /* consume through DONE */ }
+      }
+      await stopping;
+      if (force) {
+        expect(up.stats.cancels).toBe(1);
+        await expect(reader.read()).rejects.toThrow("server_shutdown");
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(app.runtimeState()).toBe("STOPPED");
+      idle();
+    } finally {
+      for (const lease of held) lease.release();
+      await runtime.stop();
+    }
+  });
+}
+
+test("seed 93: 1000 streamed requests, four concurrent, no lost terminal events", async () => {
+  const { app, post, idle } = fixture(4);
+  let seed = 93;
+  const counts = [0, 0, 0];
+  const sources: ReturnType<typeof source>[] = [];
+  using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const up = source(frame, done, null);
+    sources.push(up);
+    return up.respond(init?.signal);
+  });
+  const snapshot = async () => (await app.request("/v1/telemetry")).json();
+  const before = (await snapshot()).inferences;
+  for (let wave = 0; wave < 250; wave++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const kind = Math.max(0, seed % 5 - 2);
+    counts[kind] += 4;
+    const clients = Array.from({ length: 4 }, () => new AbortController());
+    const responses = await Promise.all(clients.map(client => post(client.signal)));
+    expect(app.inFlightTotal()).toBe(4);
+    await Promise.all(responses.map(async (response, i) => {
+      expect(response.status).toBe(200);
+      if (!kind) expect(await response.text()).toContain("[DONE]");
+      else {
+        const reader = response.body!.getReader();
+        expect((await reader.read()).done).toBe(false);
+        if (kind === 1) clients[i].abort();
+        else await reader.cancel();
+      }
+    }));
+    await Promise.resolve();
+    for (const up of sources.splice(0)) {
+      expect(up.stats.pulls).toBe(kind ? 1 : 3);
+      expect(up.stats.cancels).toBe(kind ? 1 : 0);
+    }
+    idle();
+  }
+  expect(counts).toEqual([588, 236, 176]);
+  expect(fetch).toHaveBeenCalledTimes(1000);
+  const { lifecycle, inferences } = await snapshot();
+  expect(lifecycle).toMatchObject({ active_leases: 0, waiting: 0, open_streams: 0, pending_reservations: 0,
+    oldest_request_ms: 0, duplicate_finalizations: 0 });
+  for (const [key, total] of Object.entries({ client_requests: 1000, upstream_attempts: 1000, accepted: 1000,
+    completed: counts[0], cancelled: counts[1] + counts[2], failed: 0 })) {
+    expect(inferences[key] - before[key]).toBe(total);
+  }
+}, 30000);

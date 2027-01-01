@@ -38,9 +38,9 @@ export interface ModelSwitchPlan {
  * Criterion is metadata-based (not name-hardcoded), so it stays machine-adaptive:
  * only llm/vlm entries with a declared context length are selectable for execution.
  */
-export async function listModels(): Promise<LmsModel[]> {
+export async function listModels(signal?: AbortSignal): Promise<LmsModel[]> {
   try {
-    const r = await fetch(`${LMSTUDIO_BASE}/api/v0/models`);
+    const r = await fetch(`${LMSTUDIO_BASE}/api/v0/models`, { signal });
     if (!r.ok) return [];
     const data = (await r.json()) as { data?: LmsModel[] };
     return (data.data ?? []).filter(

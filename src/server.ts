@@ -352,6 +352,11 @@ export function createApp(deps: AppDeps = {}) {
   const app = new Hono();
   const maxInFlight = Math.max(0, Math.floor(deps.maxInFlightTotal ?? 64));
   let inFlight = 0;
+  let state: "RUNNING" | "DRAINING" | "STOPPED" = "RUNNING";
+  let executing = 0;
+  const queueStop = new AbortController();
+  const shutdown = new AbortController();
+  const unavailable = () => Response.json({ error: { code: "server_draining", message: "Server draining" } }, { status: 503 });
   const activeRequests = new Map<string, number>();
   let openStreams = 0, pendingReservations = 0, duplicateFinalizations = 0;
   const lifecycleSnapshot = () => {
@@ -459,6 +464,16 @@ export function createApp(deps: AppDeps = {}) {
       });
     }
   }
+  for (const path of ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/execute"]) {
+    app.use(path, async (c, next) => {
+      if (c.req.method !== "POST") return next();
+      if (state !== "RUNNING") return unavailable();
+      if (path !== "/v1/execute") return next();
+      executing++;
+      try { await next(); } finally { executing--; }
+    });
+  }
+  app.get("/ready", (c) => state === "RUNNING" ? c.json({ ready: true }) : unavailable());
   // ---- Commit 13: local-only guard + read-only telemetry snapshot ----
   // Peer is proven by the real socket (c.env.peerAddress) or an injected
   // deps.getPeerAddress; forwarded headers are never trusted. In-memory
@@ -873,6 +888,7 @@ export function createApp(deps: AppDeps = {}) {
   // --- OpenAI-compatible chat completions (Sprint 1) ---
 
   app.post("/v1/chat/completions", async (c) => {
+    const requestSignal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
     // One fixed admission charge per logical inference, shared across attempts.
     let reservation: string | undefined;
     let streaming = false;
@@ -1079,6 +1095,7 @@ export function createApp(deps: AppDeps = {}) {
     // A delegated /v1/messages request and all its attempts share one slot.
     const inFlightGuard = localOnlyGuard(c);
     if (inFlightGuard !== undefined) return inFlightGuard;
+    if (state !== "RUNNING") return unavailable();
     if (inFlight >= maxInFlight) {
       return c.json({ error: { type: "upstream_error", code: "server_overloaded", message: "Server overloaded" } }, 503, { "Retry-After": "1" });
     }
@@ -1377,7 +1394,7 @@ export function createApp(deps: AppDeps = {}) {
     };
     const revalidateDispatch = (target: typeof first, hasVram: boolean) => {
       if (!unifiedResolver) return;
-      c.req.raw.signal.throwIfAborted();
+      requestSignal.throwIfAborted();
       if (rateCooldown.remainingMs(target.engine.name) > 0) throw new Error("dispatch_revalidation:cooldown_429");
       if (privateRequest && target.engine !== (deps.ollama ?? ollamaEngine)) throw new Error("dispatch_revalidation:privacy");
       if (!dispatchProfileQuery) return;
@@ -1482,6 +1499,7 @@ export function createApp(deps: AppDeps = {}) {
       }
       const { tier, engine, model: resolvedModel, provider: providerLabel } = attempt;
       const breaker = getBreaker(engine.name);
+      if (shutdown.signal.aborted) return unavailable();
       if (c.req.raw.signal.aborted) {
         return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
       }
@@ -1528,8 +1546,12 @@ export function createApp(deps: AppDeps = {}) {
       };
       try {
         if (tier === "T1" && t1QueueEnabled) {
-          const admission = await t1Guard.acquireQueued(c.req.raw.signal, Math.min(30_000, budget.remainingMs()));
+          const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()));
           if (typeof admission !== "string") t1Lease = admission;
+          if (queueStop.signal.aborted) {
+            receipts.finish?.("retry");
+            return unavailable();
+          }
           if (admission === "aborted" || c.req.raw.signal.aborted) {
             receipts.finish?.("retry");
             return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
@@ -1556,7 +1578,7 @@ export function createApp(deps: AppDeps = {}) {
           }
         }
         if (budget.remainingMs() <= 0) throw new Error("dispatch_budget:deadline");
-        const ownerSignal = t1Lease ? AbortSignal.any([c.req.raw.signal, t1Lease.bind()]) : c.req.raw.signal;
+        const ownerSignal = t1Lease ? AbortSignal.any([requestSignal, t1Lease.bind()]) : requestSignal;
         const abort = createRequestAbortSignal(ownerSignal, attemptBudgetMs());
         attemptSignal = abort.signal;
         dispose = () => abort.dispose();
@@ -1592,7 +1614,7 @@ export function createApp(deps: AppDeps = {}) {
           const { tier, engine, model: resolvedModel, provider: providerLabel } = target;
           const breaker = getBreaker(engine.name);
           if (leg === "hedge") {
-            if (c.req.raw.signal.aborted) throw new Error("client_abort");
+            if (requestSignal.aborted) throw new Error("client_abort");
             const denial = budget.check(targetIdentity(engine.name, providerLabel, resolvedModel));
             if (denial !== null) throw new Error(`hedge_not_admissible:${denial}`);
             if (rateCooldown.remainingMs(engine.name) > 0) throw new Error("hedge_not_admissible:cooldown");
@@ -1886,7 +1908,7 @@ export function createApp(deps: AppDeps = {}) {
             if (denial !== null) throw new Error(`dispatch_budget:${denial}`);
             // The verifier retry has a distinct transport but shares the request budget.
             finishAttempt();
-            const retryAbort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
+            const retryAbort = createRequestAbortSignal(requestSignal, attemptBudgetMs());
             attemptSignal = retryAbort.signal;
             const retry = await meteredChat(fallback, retryAbort.signal).finally(() => retryAbort.dispose());
             const retryCost = estimateCostUsd(retry, pricing);
@@ -1974,6 +1996,11 @@ export function createApp(deps: AppDeps = {}) {
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
+        if (shutdown.signal.aborted) {
+          breaker.cancelProbe();
+          receipts.finish?.("ambiguous");
+          return unavailable();
+        }
         if (!clientAbort && msg.startsWith("Error: dispatch_revalidation:")) {
           breaker.cancelProbe();
           receipts.finish?.("retry");
@@ -2279,10 +2306,14 @@ export function createApp(deps: AppDeps = {}) {
       return c.json({ error: "invalid_body", detail: "expected JSON with string field 'prompt'" }, 400);
     }
 
+    if (state !== "RUNNING") return unavailable();
+    const signal = AbortSignal.any([c.req.raw.signal, shutdown.signal]);
     const plan = classify(body);
-    const models = selectExecutionModels(await listModels());
+    const models = selectExecutionModels(await listModels(signal));
+    if (signal.aborted) return unavailable();
     const modelIds = models.map((m) => m.id);
-    const result = await executePlan(plan, body.prompt, modelIds);
+    const result = await executePlan(plan, body.prompt, modelIds, signal);
+    if (shutdown.signal.aborted) return unavailable();
     const latency = Math.round((performance.now() - t0) * 100) / 100;
 
     // Record trace with actual execution details.
@@ -2345,55 +2376,78 @@ export function createApp(deps: AppDeps = {}) {
   return c.html(renderDashboardHtml(PACKAGE_VERSION));
 });
 
-  // v0.6.2 Task 1: expose the GpuGuard handle so the real bootstrap (and only
-  // it) can start/stop polling without re-creating the guard. createApp itself
-  // never starts background timers: tests importing this module stay clean.
-  return Object.assign(app, { closeQuota: () => quota?.close(), inFlightTotal: () => inFlight, gpuGuard });
+  return Object.assign(app, {
+    closeQuota: () => quota?.close(), inFlightTotal: () => inFlight, gpuGuard,
+    runtimeState: () => state,
+    beginDrain() {
+      if (state !== "RUNNING") return;
+      state = "DRAINING";
+      queueStop.abort();
+    },
+    quiescent: () => !executing && !inFlight && !pendingReservations && !openStreams && !t1Guard.waiting() && !t1Guard.inFlight(),
+    cancelRemaining: () => shutdown.abort(new Error("server_shutdown")),
+    markStopped: () => { state = "STOPPED"; },
+  });
 }
 
-/**
- * v0.6.2 Task 1: wire the GpuGuard lifecycle into the real runtime only.
- * startRuntime() starts GPU polling, registers SIGINT/SIGTERM shutdown once,
- * and returns an idempotent stop() that both stops the guard and removes the
- * signal listeners (no leaks, no Bun test warnings). Only the entrypoint
- * (`bun run src/server.ts`, guarded by import.meta.main) calls this: imports
- * of createApp() in tests never start polling or background timers.
- */
 export interface RuntimeHandle {
   stop(): Promise<void>;
 }
 
-export function startRuntime(app: ReturnType<typeof createApp>, opts?: { onSignal?: () => void }): RuntimeHandle {
+export function startRuntime(app: ReturnType<typeof createApp>, opts?: {
+  onSignal?: () => void;
+  drainMs?: number;
+  closeListener?: () => Promise<void>;
+}): RuntimeHandle {
+  const ms = opts?.drainMs ?? Number(process.env.RORA_DRAIN_TIMEOUT_MS ?? 10000);
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms > 300000) throw new RangeError("invalid drain timeout");
   app.gpuGuard.start();
-  let stopped = false;
-  const onSignal = () => {
-    void app.gpuGuard.stop();
-    if (opts?.onSignal) opts.onSignal();
+  let stopping: Promise<void> | undefined;
+  const waitIdle = async (duration: number) => {
+    const deadline = performance.now() + duration;
+    while (!app.quiescent() && performance.now() < deadline) await Bun.sleep(5);
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-  return {
-    stop: async () => {
-      if (stopped) return;
-      stopped = true;
+  const drain = async () => {
+    try {
+      await waitIdle(ms);
+      if (!app.quiescent()) {
+        app.cancelRemaining();
+        await waitIdle(1000);
+      }
+      await Promise.all([opts?.closeListener?.(), app.gpuGuard.stop()]);
+      if (!app.quiescent()) throw new Error("shutdown_cleanup_incomplete");
+      app.closeQuota();
+      app.markStopped();
+    } finally {
       process.removeListener("SIGINT", onSignal);
       process.removeListener("SIGTERM", onSignal);
-      await app.gpuGuard.stop();
-    },
+    }
   };
+  const stop = () => {
+    if (!stopping) {
+      stopping = Promise.resolve().then(drain);
+      app.beginDrain();
+    }
+    return stopping;
+  };
+  const onSignal = () => {
+    if (stopping) return;
+    void stop().catch(() => {
+      console.error("[rora] shutdown incomplete");
+      process.exitCode = 1;
+    });
+    opts?.onSignal?.();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  return { stop };
 }
 
 const app = createApp();
-if (import.meta.main) {
-  // Real server boot (not a test import): GPU polling starts here.
-  // SIGINT/SIGTERM must actually terminate the real process: stop the GPU
-  // guard, then exit so bun/native servers do not hang on a second signal.
-  startRuntime(app, { onSignal: () => process.exit(0) });
-}
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 4000);
 
-export default {
+const options = {
   hostname: host,
   port,
   // Commit 13: inject the real peer address so local-only routes can verify it.
@@ -2401,4 +2455,15 @@ export default {
     app.fetch(req, { peerAddress: server?.requestIP(req)?.address ?? null }),
 };
 
-console.log(`[rora] control-plane listening on ${host}:${port} (v${PACKAGE_VERSION})`);
+// Own the listener explicitly; do not let Bun auto-serve the main module too.
+if (import.meta.main) {
+  const server = Bun.serve(options);
+  try {
+    startRuntime(app, { closeListener: () => server.stop(true) });
+  } catch (error) {
+    await server.stop(true);
+    throw error;
+  }
+  console.log(`[rora] control-plane listening on ${host}:${server.port} (v${PACKAGE_VERSION})`);
+}
+export default import.meta.main ? undefined : options;
