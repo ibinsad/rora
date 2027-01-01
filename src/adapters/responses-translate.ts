@@ -1,5 +1,5 @@
 /** Pure OpenAI Responses API <-> chat completions translation. Zero external dependencies. */
-import { sseFrames } from "./sse-frames";
+import { sseFrames, TRANSLATED_DONE } from "./sse-frames";
 
 import { randomUUID } from "node:crypto";
 
@@ -218,7 +218,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
             startResponse();
             finishResponse();
             while (out.length > 0) controller.enqueue(out.shift()!);
-            await reader.cancel();
+            await reader.cancel(TRANSLATED_DONE);
             controller.close();
             return;
           }

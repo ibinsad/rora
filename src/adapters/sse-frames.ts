@@ -1,3 +1,5 @@
+export const TRANSLATED_DONE = Symbol("translated_done");
+
 /** Translation only: never rewrite the raw gateway stream. */
 export async function* sseFrames(reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>) {
   const decoder = new TextDecoder();

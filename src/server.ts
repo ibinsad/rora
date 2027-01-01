@@ -11,6 +11,7 @@ import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
+import { TRANSLATED_DONE } from "./adapters/sse-frames";
 import { QuotaGuard } from "./core/quota/quota-guard";
 import { LiveCounters } from "./core/4-telemetry/live-counters";
 import { runEvals } from "./core/4-telemetry/evals";
@@ -1672,9 +1673,10 @@ export function createApp(deps: AppDeps = {}) {
           abort.dispose();
           lease?.release();
           releaseSlot();
-          settle(!cancel);
+          const completed = !cancel || reason === TRANSLATED_DONE;
+          settle(completed);
           if (metrics) {
-            if (!cancel) liveCounters.recordCompleted();
+            if (completed) liveCounters.recordCompleted();
             else if (clientCancelled || c.req.raw.signal.aborted) liveCounters.recordCancelled();
             else liveCounters.recordFailed();
           }
@@ -1743,6 +1745,11 @@ export function createApp(deps: AppDeps = {}) {
           },
           cancel(reason) {
             finish(true, reason, true);
+            if (reason === TRANSLATED_DONE) {
+              receipts.finish?.("resolved");
+              rec.stream_complete_ms = performance.now() - t0;
+              return;
+            }
             receipts.finish?.("ambiguous");
             rec.error = "client_cancelled";
           },

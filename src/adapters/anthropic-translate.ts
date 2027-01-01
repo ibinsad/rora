@@ -1,5 +1,5 @@
 /** Pure Anthropic <-> OpenAI translation helpers. Zero external dependencies. */
-import { sseFrames } from "./sse-frames";
+import { sseFrames, TRANSLATED_DONE } from "./sse-frames";
 
 function safeJsonParse(raw: unknown, fallback: unknown): unknown {
   if (typeof raw !== "string") return fallback;
@@ -211,7 +211,7 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
             startMessage();
             finishMessage();
             while (out.length > 0) controller.enqueue(out.shift()!);
-            await reader.cancel();
+            await reader.cancel(TRANSLATED_DONE);
             controller.close();
             return;
           }
