@@ -1,6 +1,6 @@
 {
   "name": "rora",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Self-hosted, local-first OpenAI-compatible AI gateway for coding agents and local LLMs.",
   "type": "module",
   "license": "Apache-2.0",

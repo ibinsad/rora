@@ -28,6 +28,14 @@ RORA coordinates multiple routers, local runners and cloud models behind a singl
 - **Hot-reload LKG** — last-known-good generation swap for the verified pair (routingHash || profilesHash); identical generation = idempotent no-op; slow reload can never replace newer snapshot.
 - **Roadmap (v0.9.1)** — extensible custom profiles via YAML + hot-reload LKG; currently experimental.
 
+## Optional HTTP controls (v0.9.2)
+
+All four switches default to off. Set `RORA_T1_QUEUE_ENABLED=true` for bounded FIFO admission and `RORA_UNIFIED_RESOLVER=true` for shared routing decisions. Profile availability depends on target eligibility.
+
+- `RORA_QUOTA_GUARD_ENABLED=true`: set both `RORA_QUOTA_DAILY_MICROUSD` and `RORA_QUOTA_WEEKLY_MICROUSD` (nonnegative integers, default 0, fail closed). `RORA_QUOTA_DB` defaults to `rora-quota.sqlite` in the working directory; server `--db PATH` overrides it. The global UTC ledger reserves a fixed `RORA_QUOTA_REQUEST_MICROUSD` (positive integer, default 1) before first dispatch. Retries share the reservation. Success consumes it; failure or stream cancellation releases it. Cache hits without dispatch are free. This is an admission tariff, not metered provider billing. A hard crash can leave reservations until window rollover.
+- Exhaustion returns `429 quota_guard_blocked`. `POST /v1/plan?peek=true` reports the reason without reserving. Local `GET /v1/telemetry` exposes `quota` when enabled.
+- `RORA_INFERENCE_METRICS=true`: telemetry adds `inferences`. Chat, Responses and Messages count once per client request; actual dispatches count separately, including retries. Plans do not increment inference counters.
+
 ## Known Limitations (v0.9.0)
 
 - The `tool_call_id` registry is in-memory only: entries lost on restart and subject to TTL/LRU eviction once settled.

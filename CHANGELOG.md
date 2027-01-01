@@ -1,3 +1,15 @@
+## [0.9.2] - 2027-01-01
+
+### Added
+- Optional bounded T1 queue and shared profile resolver for chat and plan peek.
+- Profiles `rora:local`, `rora:fast` and `rora:verifyhq`.
+- Opt-in SQLite admission quota with HTTP 429 on exhaustion and read-only snapshots.
+- Opt-in inference counters separate client requests from upstream attempts.
+- Runner primitives for stale budget reservation cleanup.
+
+### Fixed
+- Normalize observed Responses usage for JSON and SSE.
+
 ## [0.9.1] - 2026-12-31
 
 ### Added
