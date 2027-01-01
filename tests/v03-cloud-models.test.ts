@@ -213,7 +213,7 @@ describe("v0.3 cloud routing and dynamic models", () => {
       const res = await app.request("/v1/models");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { data: { id: string }[] };
-      expect(body.data.map((m) => m.id)).toEqual(["rora-auto", "rora-fast", "rora-slow", "rora:auto", "rora:autofrontier", "rora:autofrontiergpu", "rora:autofrontierfree", "rora:code", "rora:verify"]);
+      expect(body.data.map((m) => m.id)).toEqual(["rora-auto", "rora-fast", "rora-slow", "rora:auto", "rora:autofrontier", "rora:autofrontiergpu", "rora:autofrontierfree", "rora:code", "rora:local", "rora:fast", "rora:verify", "rora:verifyhq"]);
     });
     await localMock.stop();
   });

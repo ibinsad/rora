@@ -15,7 +15,10 @@ export const profileContractSchema = z.object({
     "rora:autofrontiergpu",
     "rora:autofrontierfree",
     "rora:code",
+    "rora:local",
+    "rora:fast",
     "rora:verify",
+    "rora:verifyhq",
   ]),
   tier_floor: z.number().int().min(0).max(3).optional(),
   billing: z.enum(["local", "free", "included", "payg"]).optional(),
@@ -82,6 +85,9 @@ export function defaultModelProfilesConfig(): ModelProfilesConfig {
       { id: "rora:autofrontierfree", tier_floor: 2, billing: "free", max_cost_usd: 0 },
       { id: "rora:code", require_capabilities: ["tools", "json_schema"] },
       { id: "rora:verify", require_capabilities: [] },
+      { id: "rora:local", billing: "local", max_cost_usd: 0 },
+      { id: "rora:fast", tier_floor: 1 },
+      { id: "rora:verifyhq", billing: "payg" },
     ],
   });
 }

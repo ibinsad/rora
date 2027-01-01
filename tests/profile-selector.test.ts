@@ -34,14 +34,17 @@ function baseQuery(): SelectionQuery {
 }
 
 describe("ProfileId contract", () => {
-  test("lists all six profiles exported", () => {
+  test("lists all nine profiles exported", () => {
     expect(PROFILE_IDS).toEqual([
       "rora:auto",
       "rora:autofrontier",
       "rora:autofrontiergpu",
       "rora:autofrontierfree",
       "rora:code",
+      "rora:local",
+      "rora:fast",
       "rora:verify",
+      "rora:verifyhq",
     ]);
   });
 

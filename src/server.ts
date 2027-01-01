@@ -719,7 +719,9 @@ export function createApp(deps: AppDeps = {}) {
             const { winner } = rankProfile(outcome.target, outcome.available, query, privateRequest, remembered);
             resolved = describeResolution(publicTarget(winner, privateRequest), "profile_contract",
               outcome.available.filter(target => target !== winner).map(target => publicTarget(target, privateRequest)),
-              optimizations.ewma_scorer && ewmaScorer.score(physicalProfileProvider(winner, privateRequest), winner.id).degraded);
+              optimizations.ewma_scorer && ewmaScorer.score(physicalProfileProvider(winner, privateRequest), winner.id).degraded,
+              undefined,
+              profile === "rora:verifyhq" && family !== null);
           } else {
             resolved = describeResolution(null, outcome.kind === "no_route" ? outcome.code : outcome.kind, [], false, outcome.kind === "cooldown_429" ? outcome.retryAfterSec : undefined);
           }

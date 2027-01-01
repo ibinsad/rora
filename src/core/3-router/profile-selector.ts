@@ -29,7 +29,10 @@ export type ProfileId =
   | "rora:autofrontiergpu"
   | "rora:autofrontierfree"
   | "rora:code"
-  | "rora:verify";
+  | "rora:local"
+  | "rora:fast"
+  | "rora:verify"
+  | "rora:verifyhq";
 
 export const PROFILE_IDS: readonly ProfileId[] = [
   "rora:auto",
@@ -37,7 +40,10 @@ export const PROFILE_IDS: readonly ProfileId[] = [
   "rora:autofrontiergpu",
   "rora:autofrontierfree",
   "rora:code",
+  "rora:local",
+  "rora:fast",
   "rora:verify",
+  "rora:verifyhq",
 ];
 
 /**
@@ -173,6 +179,7 @@ function effectivePrivacy(query: SelectionQuery): PrivacyMode {
   // cannot be weakened by any profile, and vice-versa the profile cannot
   // weaken a stricter request floor.
   if (query.profile === "rora:autofrontiergpu") return "local_only";
+  if (query.profile === "rora:local") return "local_only";
   return query.privacy;
 }
 
@@ -204,6 +211,15 @@ function passesProfileContract(query: SelectionQuery, target: SelectableTarget, 
       // Independent verification: exclude the writer's family. The caller
       // must supply the family via X-Rora-Exclude-Family; we never invent it.
       return true; // family exclusion is applied with the validated header below
+    case "rora:local":
+      // Local execution only: local billing, privacy forced local_only.
+      return target.billing === "local";
+    case "rora:fast":
+      // Fast tier: local GPU or zero-cost free cloud; never payg.
+      return target.billing === "local" || (target.billing === "free" && target.maxCostUsd === 0);
+    case "rora:verifyhq":
+      // High-quality verification against a paid frontier: paid targets only.
+      return target.billing === "payg";
   }
 }
 
@@ -215,7 +231,7 @@ export type ResolutionTarget = {
 };
 
 /** Public projection of a resolved snapshot; no credentials, I/O or clock reads. */
-export function describeResolution(target: ResolutionTarget | null, reason: string, fallbacks: readonly ResolutionTarget[] = [], degraded = false, retryAfterSec?: number) {
+export function describeResolution(target: ResolutionTarget | null, reason: string, fallbacks: readonly ResolutionTarget[] = [], degraded = false, retryAfterSec?: number, crossFamilyApplied = false) {
   return {
     resolvedProvider: target?.provider ?? null,
     resolvedModel: target?.model ?? null,
@@ -224,6 +240,7 @@ export function describeResolution(target: ResolutionTarget | null, reason: stri
     reason, fallbacks, available: target !== null, degraded,
     fallback_reason: degraded ? reason : null,
     quota: retryAfterSec === undefined ? { status: "unknown" } : { status: "blocked", retry_after_sec: retryAfterSec },
+    cross_family_applied: crossFamilyApplied,
   };
 }
 
