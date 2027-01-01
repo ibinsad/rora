@@ -196,7 +196,7 @@ test("responses SSE streams function_call items with argument deltas and done", 
   expect(eventNames(text)).toEqual(["response.created", "response.output_item.added", "response.reasoning_summary_text.delta", "response.output_item.done", "response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.delta", "response.output_item.done", "response.output_item.added", "response.function_call_arguments.delta", "response.output_item.done", "response.output_item.added", "response.output_text.delta", "response.output_item.done", "response.completed"]);
   expect(text).toContain('"call_id":"call_1"');
   expect(text).toContain('"arguments":"{\\"city\\":\\"ROME\\"}"');
-  expect(text).toContain('"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}');
+  expect(text).toContain('"usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}');
 });
 
 test("anthropic thinking maps to reasoning effort and back to a thinking block", async () => {

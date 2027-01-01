@@ -40,6 +40,35 @@ export function responsesToOpenAiRequest(body: Record<string, unknown>): Record<
   return oai;
 }
 
+interface ResponsesUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
+function usageFields(value: unknown): ResponsesUsage {
+  if (!value || typeof value !== "object") return {};
+  const usage = value as Record<string, unknown>;
+  const valid = (n: unknown): number | undefined => typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
+  const result: ResponsesUsage = {};
+  const input = valid(usage.input_tokens) ?? valid(usage.prompt_tokens);
+  const output = valid(usage.output_tokens) ?? valid(usage.completion_tokens);
+  const total = valid(usage.total_tokens);
+  if (input !== undefined) result.input_tokens = input;
+  if (output !== undefined) result.output_tokens = output;
+  if (total !== undefined) result.total_tokens = total;
+  return result;
+}
+
+function finalizeUsage(usage: ResponsesUsage): ResponsesUsage | undefined {
+  const { input_tokens, output_tokens, total_tokens } = usage;
+  if (total_tokens === undefined && input_tokens !== undefined && output_tokens !== undefined) {
+    const total = input_tokens + output_tokens;
+    if (Number.isFinite(total)) return { ...usage, total_tokens: total };
+  }
+  return Object.keys(usage).length ? usage : undefined;
+}
+
 /** Translate a chat completions response into an OpenAI Responses API response.
  * Real usage is propagated; usage is omitted when upstream provided none (no fabricated zeros). */
 export function openAiToResponsesResponse(oai: Record<string, unknown>, requestedModel: string): Record<string, unknown> {
@@ -70,17 +99,10 @@ export function openAiToResponsesResponse(oai: Record<string, unknown>, requeste
     output_text: text,
   };
 
-  // Propagate real usage only; never fabricate zeros. Real shapes vary:
-  // top-level `usage` (OpenAI) or per-choice `usage` (openai-compat backends).
-  const choiceUsage = Array.isArray(oai.choices) ? (oai.choices[0] as { usage?: unknown } | undefined)?.usage : undefined;
-  const usage = (oai.usage ?? choiceUsage) as { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } | undefined;
-  if (usage && (typeof usage.prompt_tokens === "number" || typeof usage.completion_tokens === "number" || typeof usage.total_tokens === "number")) {
-    response.usage = {
-      prompt_tokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0,
-      completion_tokens: typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0,
-      total_tokens: typeof usage.total_tokens === "number" ? usage.total_tokens : 0,
-    };
-  }
+  // Top-level counters take precedence over backend-specific per-choice counters.
+  const choiceUsage = (choices[0] as { usage?: unknown } | undefined)?.usage;
+  const usage = finalizeUsage({ ...usageFields(choiceUsage), ...usageFields(oai.usage) });
+  if (usage) response.usage = usage;
 
   return response;
 }
@@ -92,7 +114,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   let started = false;
   let finished = false;
   let responseId = "resp_" + randomUUID();
-  let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
+  let upstreamUsage: ResponsesUsage = {};
   // Commit 11b: sequential output items (message text / reasoning / function_call).
   let openKind: "message" | "reasoning" | "function" | null = null;
   let outputIndex = 0;
@@ -163,6 +185,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
     if (finished) return;
     finished = true;
     closeItem();
+    const usage = finalizeUsage(upstreamUsage);
     emit("response.completed", {
       type: "response.completed",
       response: {
@@ -170,7 +193,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
         object: "response",
         model: requestedModel,
         status: "completed",
-        ...(upstreamUsage ? { usage: { prompt_tokens: upstreamUsage.prompt_tokens ?? 0, completion_tokens: upstreamUsage.completion_tokens ?? 0, total_tokens: upstreamUsage.total_tokens ?? 0 } } : {}),
+        ...(usage ? { usage } : {}),
       },
     });
   };
@@ -200,15 +223,9 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
             return;
           }
           try {
-            const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }[] };
+            const delta = JSON.parse(payload) as { usage?: unknown; choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: unknown }[] };
             startResponse();
-            if (delta.choices && delta.choices[0] && delta.choices[0].usage) {
-              upstreamUsage = {
-                prompt_tokens: typeof delta.choices[0].usage.prompt_tokens === "number" ? delta.choices[0].usage.prompt_tokens : undefined,
-                completion_tokens: typeof delta.choices[0].usage.completion_tokens === "number" ? delta.choices[0].usage.completion_tokens : undefined,
-                total_tokens: typeof delta.choices[0].usage.total_tokens === "number" ? delta.choices[0].usage.total_tokens : undefined,
-              };
-            }
+            upstreamUsage = { ...upstreamUsage, ...usageFields(delta.choices?.[0]?.usage), ...usageFields(delta.usage) };
             const c = delta.choices?.[0]?.delta?.content;
             if (typeof c === "string" && c.length > 0) {
               openItem("message");

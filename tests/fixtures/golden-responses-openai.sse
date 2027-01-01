@@ -41,5 +41,5 @@ event: response.output_item.done
 data: {"type":"response.output_item.done","response_id":"resp_FIXTURE","output_index":4,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fatto"}]}}
 
 event: response.completed
-data: {"type":"response.completed","response":{"id":"resp_FIXTURE","object":"response","model":"rora-fast","status":"completed","usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}}
+data: {"type":"response.completed","response":{"id":"resp_FIXTURE","object":"response","model":"rora-fast","status":"completed","usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}}}
 

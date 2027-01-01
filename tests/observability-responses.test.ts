@@ -8,6 +8,34 @@ import { createAdminRoutes } from "../src/admin-api/routes";
 import { FileHitlStore } from "../src/core/5-verification/hitl-store";
 import { LocalDirectorSupervisor } from "../src/core/5-verification/director";
 import { AppRegistry } from "../src/core/0-gateway/auth-budget";
+import { openAiSseToResponsesSse, openAiToResponsesResponse } from "../src/adapters/responses-translate";
+
+test("Responses JSON normalizes real usage without fabricating missing counters", () => {
+  const usage = (input: Record<string, unknown>) => openAiToResponsesResponse(input, "fixture").usage;
+  expect(usage({ usage: { prompt_tokens: 0, completion_tokens: 4 } })).toEqual({ input_tokens: 0, output_tokens: 4, total_tokens: 4 });
+  expect(usage({ usage: { prompt_tokens: Infinity, completion_tokens: 0 } })).toEqual({ output_tokens: 0 });
+  expect(usage({ usage: { total_tokens: 0 } })).toEqual({ total_tokens: 0 });
+  expect(usage({ usage: { prompt_tokens: -1, completion_tokens: "4", total_tokens: NaN } })).toBeUndefined();
+  expect(usage({ choices: [{ usage: { prompt_tokens: 3 } }], usage: { output_tokens: 0 } })).toEqual({ input_tokens: 3, output_tokens: 0, total_tokens: 3 });
+  const canonical = { input_tokens: 3, output_tokens: 0, total_tokens: 8 };
+  expect(usage({ usage: { ...canonical, prompt_tokens: 1 } })).toEqual(canonical);
+  expect(usage({ usage: usage({ usage: canonical }) })).toEqual(canonical);
+});
+
+test("Responses SSE incorporates terminal usage with empty choices in one completion", async () => {
+  const frames = [
+    { choices: [{ delta: { content: "hello" }, usage: { prompt_tokens: 0 } }] },
+    { choices: [], usage: { completion_tokens: 4 } },
+    { choices: [], usage: { completion_tokens: 4 } },
+  ];
+  const body = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\ndata: [DONE]\n\n";
+  const translated = await new Response(openAiSseToResponsesSse(new Response(body).body!, "fixture")).text();
+  const events = translated.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  const completions = events.filter(event => event.type === "response.completed");
+  expect(completions).toHaveLength(1);
+  expect(completions[0].response.usage).toEqual({ input_tokens: 0, output_tokens: 4, total_tokens: 4 });
+  expect(events.filter(event => event.type === "response.output_text.delta")).toHaveLength(1);
+});
 
 const ADMIN_TOKEN = "***";
 

@@ -81,7 +81,7 @@ for (const path of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) {
       expect(json.object).toBe("response");
       expect(json.output_text).toBe("ciao");
       expect(json.output?.[0]?.content?.[0]?.text).toBe("ciao");
-      expect(json.usage).toMatchObject({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+      expect(json.usage).toMatchObject({ input_tokens: 10, output_tokens: 5, total_tokens: 15 });
     } else if (path === "/v1/chat/completions") {
       expect(json.choices[0].message.content).toBe("ciao");
     } else {
