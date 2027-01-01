@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeAll, afterEach } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll, afterEach } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,11 @@ import { type QuotaLimits } from "../src/core/quota/quota-guard";
 
 const dbs: string[] = [];
 
+const previousFlag = process.env.RORA_QUOTA_GUARD_ENABLED;
+afterAll(() => {
+  if (previousFlag === undefined) delete process.env.RORA_QUOTA_GUARD_ENABLED;
+  else process.env.RORA_QUOTA_GUARD_ENABLED = previousFlag;
+});
 beforeAll(() => {
   process.env.RORA_QUOTA_GUARD_ENABLED = "true";
 });

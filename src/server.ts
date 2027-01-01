@@ -11,6 +11,7 @@ import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
+import { QuotaGuard } from "./core/quota/quota-guard";
 import { LiveCounters } from "./core/4-telemetry/live-counters";
 import { runEvals } from "./core/4-telemetry/evals";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
@@ -396,6 +397,52 @@ export function createApp(deps: AppDeps = {}) {
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
   const liveCounters = new LiveCounters();
+  const metrics = ["1", "true"].includes(process.env.RORA_INFERENCE_METRICS ?? "");
+  const guardEnabled = ["1", "true"].includes(process.env.RORA_QUOTA_GUARD_ENABLED ?? "");
+  const quotaValue = (name: string, fallback: number) => {
+    const value = Number(process.env[name] ?? fallback);
+    if (guardEnabled && (!Number.isSafeInteger(value) || value < 0)) throw new Error(`Invalid ${name}`);
+    return value;
+  };
+  const limits = {
+    dailyCapMicrousd: quotaValue("RORA_QUOTA_DAILY_MICROUSD", 0),
+    weeklyCapMicrousd: quotaValue("RORA_QUOTA_WEEKLY_MICROUSD", 0),
+    ratelimitRemainingMicrousd: null, cooldownUntilMs: null,
+  };
+  const unit = quotaValue("RORA_QUOTA_REQUEST_MICROUSD", 1);
+  if (guardEnabled && !unit) throw new Error("Invalid RORA_QUOTA_REQUEST_MICROUSD");
+  const dbArg = process.argv.indexOf("--db");
+  const quota = guardEnabled ? new QuotaGuard((dbArg >= 0 ? process.argv[dbArg + 1] : undefined)
+    ?? process.env.RORA_QUOTA_DB ?? "rora-quota.sqlite") : null;
+  const quotaSnapshot = () => {
+    if (!quota) return null;
+    const snapshot = quota.peek("global", limits);
+    return { ...snapshot, blocked: Math.min(snapshot.dailyRemaining!, snapshot.weeklyRemaining!) < unit };
+  };
+
+  // Request identity cannot be spoofed with a client header.
+  const internal = new WeakSet<Request>();
+  const delegateChat = (req: Request) => {
+    internal.add(req);
+    return app.fetch(req);
+  };
+  if (metrics) {
+    for (const [path, endpoint] of [["chat/completions", "chat_completions"], ["responses", "responses"], ["messages", "messages"]] as const) {
+      app.use(`/v1/${path}`, async (c, next) => {
+        if (c.req.method !== "POST" || internal.has(c.req.raw)) return next();
+        liveCounters.recordClientRequest(endpoint);
+        await next();
+        const status = c.res.status;
+        if (c.res.ok) {
+          liveCounters.recordAccepted();
+          // The winning stream owns its terminal event, not the headers.
+          if (!c.res.headers.get("content-type")?.includes("text/event-stream")) liveCounters.recordCompleted();
+        } else if (status === 400 || status === 429 || status === 503) liveCounters.recordRejected(status);
+        else if (status === 499 || c.req.raw.signal.aborted) liveCounters.recordCancelled();
+        else liveCounters.recordFailed();
+      });
+    }
+  }
   // ---- Commit 13: local-only guard + read-only telemetry snapshot ----
   // Peer is proven by the real socket (c.env.peerAddress) or an injected
   // deps.getPeerAddress; forwarded headers are never trusted. In-memory
@@ -416,6 +463,8 @@ export function createApp(deps: AppDeps = {}) {
     providers: { breakers: [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state, failures: cb.failureCount() })) },
     routing: { live: liveCounters.routing(), ewma: ewmaScorer.entries(), t1: t1Guard.snapshot() },
     costs: liveCounters.costs(),
+    ...(metrics ? { inferences: liveCounters.inferenceSnapshot() } : {}),
+    ...(quota ? { quota: quotaSnapshot() } : {}),
   });
 
   // Commit 12: peek rejection reasons for /v1/plan?peek=true — read-only checks
@@ -741,8 +790,11 @@ export function createApp(deps: AppDeps = {}) {
               billingClass: target ? target.model.endsWith(":free") ? "free" : "unknown" : semantic ? "unknown" : "local" }, reason, [], fallback);
         }
       }
+      const snapshot = quotaSnapshot();
+      if (snapshot?.blocked) reasons.push("quota_guard_blocked");
       return c.json({
         ...resolved,
+        ...(snapshot ? { quota: snapshot } : {}),
         profile: plan.path,
         predictedTarget: plan.target,
         stickyHit: stickyEntry !== undefined,
@@ -805,6 +857,27 @@ export function createApp(deps: AppDeps = {}) {
   // --- OpenAI-compatible chat completions (Sprint 1) ---
 
   app.post("/v1/chat/completions", async (c) => {
+    // One fixed admission charge per logical inference, shared across attempts.
+    let reservation: string | undefined;
+    let streaming = false;
+    const settle = (success: boolean) => {
+      if (!quota || !reservation) return;
+      if (success) quota.consume(reservation, unit);
+      else quota.release(reservation);
+      reservation = undefined;
+    };
+    const beforeDispatch = (provider: string, profile: string | null) => {
+      if (quota && !reservation) {
+        const id = crypto.randomUUID();
+        if (!quota.reserve(id, "global", unit, limits).allowed) throw new Error("dispatch_revalidation:quota_guard_blocked");
+        reservation = id;
+      }
+      if (metrics) {
+        liveCounters.recordUpstreamAttempt();
+        liveCounters.recordProvider(provider);
+        liveCounters.recordProfile(profile);
+      }
+    };
     const t0 = performance.now();
     const traceId = crypto.randomUUID();
     const stageNames = ["ingress","privacy","planner","router","cache","executor","verifier","cascade","telemetry"] as const;
@@ -1517,6 +1590,7 @@ export function createApp(deps: AppDeps = {}) {
           legStates.set(leg, { upstream });
           const sentAt = performance.now();
           revalidateDispatch(target);
+          beforeDispatch(providerLabel, selectedProfile?.id ?? null);
           const up = await engine.chatStream(upstreamReq, signal);
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           const transport = reader;
@@ -1590,7 +1664,7 @@ export function createApp(deps: AppDeps = {}) {
         const events = new ToolEvents();
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let idle: ReturnType<typeof setTimeout> | undefined;
-        function finish(cancel = false, reason?: unknown) {
+        function finish(cancel = false, reason?: unknown, clientCancelled = false) {
           if (closed) return;
           closed = true;
           clearTimeout(idle);
@@ -1598,6 +1672,12 @@ export function createApp(deps: AppDeps = {}) {
           abort.dispose();
           lease?.release();
           releaseSlot();
+          settle(!cancel);
+          if (metrics) {
+            if (!cancel) liveCounters.recordCompleted();
+            else if (clientCancelled || c.req.raw.signal.aborted) liveCounters.recordCancelled();
+            else liveCounters.recordFailed();
+          }
           if (cancel) {
             upstream.abort();
             void reader.cancel(reason).catch(() => {});
@@ -1662,13 +1742,14 @@ export function createApp(deps: AppDeps = {}) {
             }
           },
           cancel(reason) {
-            finish(true, reason);
+            finish(true, reason, true);
             receipts.finish?.("ambiguous");
             rec.error = "client_cancelled";
           },
         }, { highWaterMark: 0 });
         const response = new Response(stream, { status: 200, headers: streamHeaders });
         transferred = true;
+        streaming = true;
         streamOwnsSlot = true;
         t1Lease = null;
         return response;
@@ -1729,6 +1810,7 @@ export function createApp(deps: AppDeps = {}) {
       const meteredChat = async (target: ChatEngine) => {
         let metered = false;
         revalidateDispatch(target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name });
+        beforeDispatch(target.name, selectedProfile?.id ?? null);
         const result = await target.chat(upstreamReq, abort.signal, n => { metered = true; chargeBytes(n); });
         abort.signal.throwIfAborted();
         // In-process engines may return objects without a transport reader.
@@ -1851,6 +1933,7 @@ export function createApp(deps: AppDeps = {}) {
           breaker.cancelProbe();
           receipts.finish?.("retry");
           const code = msg.slice("Error: dispatch_revalidation:".length);
+          if (code === "quota_guard_blocked") return c.json({ error: { code, message: "Quota exhausted" } }, 429);
           if (code === "cooldown_429") {
             c.header("Retry-After", String(Math.max(1, Math.ceil(rateCooldown.remainingMs(engine.name) / 1000))));
             return c.json({ error: { code, message: "Target entered cooldown before dispatch" } }, 429);
@@ -1912,6 +1995,7 @@ export function createApp(deps: AppDeps = {}) {
       opOutcomeStatus = response.ok ? "done" : "failed";
       opHttpStatus = response.status;
     } finally {
+      if (!streaming) settle(opOutcomeStatus === "done");
       // Guaranteed transition out of in-flight, even on unexpected throws.
       if (e4OpRegistered) opRegistry.finish(e4OpId!, opOutcomeStatus, opHttpStatus);
     }
@@ -1950,7 +2034,7 @@ export function createApp(deps: AppDeps = {}) {
       if (v !== undefined) headers[h] = v;
     }
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
-    const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
+    const up = await delegateChat(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
 
     const roraHeaders: Record<string, string> = {};
     for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after",
@@ -2006,7 +2090,7 @@ export function createApp(deps: AppDeps = {}) {
       if (v !== undefined) headers[h] = v;
     }
     const internalUrl = new URL("/v1/chat/completions", c.req.url).toString();
-    const up = await app.fetch(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
+    const up = await delegateChat(new Request(internalUrl, { method: "POST", headers, body: JSON.stringify(oaiBody), signal: c.req.raw.signal }));
     const roraHeaders: Record<string, string> = {};
     for (const h of ["x-rora-privacy-fallback", "x-rora-privacy", "x-rora-failover", "x-rora-model", "x-rora-provider", "x-rora-cache", "x-rora-tier", "x-rora-route-reason", "x-rora-effort", "retry-after",
       "x-rora-selected-profile", "x-rora-selected-target", "x-rora-selected-family", "x-rora-estimated-cost-usd",
@@ -2220,7 +2304,7 @@ export function createApp(deps: AppDeps = {}) {
   // v0.6.2 Task 1: expose the GpuGuard handle so the real bootstrap (and only
   // it) can start/stop polling without re-creating the guard. createApp itself
   // never starts background timers: tests importing this module stay clean.
-  return Object.assign(app, { inFlightTotal: () => inFlight, gpuGuard });
+  return Object.assign(app, { closeQuota: () => quota?.close(), inFlightTotal: () => inFlight, gpuGuard });
 }
 
 /**

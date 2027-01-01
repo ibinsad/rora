@@ -29,6 +29,7 @@ export class QuotaGuard {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
+    this.db.exec("PRAGMA busy_timeout=3000");
     this.db.exec("PRAGMA journal_mode=WAL");
     this.db.exec(`CREATE TABLE IF NOT EXISTS quota_windows (
       window TEXT NOT NULL, day TEXT NOT NULL,
@@ -180,7 +181,7 @@ export class QuotaGuard {
     }
   }
 
-  peek(_profile: string): QuotaSnapshot {
+  peek(_profile: string, limits?: QuotaLimits): QuotaSnapshot {
     const now = Date.now();
     const dailyRow = this.db
       .query("SELECT cap_microusd AS cap, spent_microusd AS spent, reserved_microusd AS reserved FROM quota_windows WHERE window='daily' AND day=?")
@@ -189,8 +190,8 @@ export class QuotaGuard {
       .query("SELECT cap_microusd AS cap, spent_microusd AS spent, reserved_microusd AS reserved FROM quota_windows WHERE window='weekly' AND day=?")
       .get(QuotaGuard.weekKey(now)) as { cap: number; spent: number; reserved: number } | null;
     return {
-      dailyRemaining: dailyRow ? dailyRow.cap - dailyRow.spent - dailyRow.reserved : null,
-      weeklyRemaining: weeklyRow ? weeklyRow.cap - weeklyRow.spent - weeklyRow.reserved : null,
+      dailyRemaining: dailyRow ? (limits?.dailyCapMicrousd ?? dailyRow.cap) - dailyRow.spent - dailyRow.reserved : limits?.dailyCapMicrousd ?? null,
+      weeklyRemaining: weeklyRow ? (limits?.weeklyCapMicrousd ?? weeklyRow.cap) - weeklyRow.spent - weeklyRow.reserved : limits?.weeklyCapMicrousd ?? null,
       ratelimitRemaining: null,
       cooldownUntilMs: null,
     };
