@@ -439,6 +439,41 @@ export class JobStore {
     return rows.map((r) => ({ opId: r.op_id, reservedMicrousd: r.reserved_microusd }));
   }
 
+  /**
+   * Reconcile reservations older than `maxAgeMs` that survived a crash and were
+   * never reconciled.  Marks them as `released` in `budget_ops` and subtracts the
+   * reserved amount back from the owning job, so a restart never freezes the
+   * daily/weekly quota permanently.
+   * Returns the list of released operations (opId + released micro‑usd).
+   */
+  cleanupStaleReservations(
+    maxAgeMs: number = 24 * 60 * 60 * 1000
+  ): Array<{ opId: string; reservedMicrousd: number }> {
+    const nowMs = this.now();
+    const released: Array<{ opId: string; reservedMicrousd: number }> = [];
+    const tx = this.db.transaction(() => {
+      const stale = this.prep(
+        `SELECT op_id, reserved_microusd, job_id FROM budget_ops
+         WHERE state = 'reserved' AND created_at < ?`
+      ).all(nowMs - maxAgeMs) as Array<{
+        op_id: string;
+        reserved_microusd: number;
+        job_id: string;
+      }>;
+      for (const row of stale) {
+        this.prep(
+          `UPDATE budget_ops SET state = 'released', updated_at = ? WHERE op_id = ? AND state = 'reserved'`
+        ).run(nowMs, row.op_id);
+        this.prep(
+          `UPDATE jobs SET reserved_microusd = reserved_microusd - ?, updated_at = ? WHERE job_id = ? AND reserved_microusd >= ?`
+        ).run(row.reserved_microusd, nowMs, row.job_id, row.reserved_microusd);
+        released.push({ opId: row.op_id, reservedMicrousd: row.reserved_microusd });
+      }
+    });
+    tx();
+    return released;
+  }
+
   getAccounting(jobId: string): Accounting | null {
     const row = this.getJob(jobId);
     if (!row) return null;
