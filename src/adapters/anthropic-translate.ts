@@ -140,7 +140,7 @@ export function openAiToAnthropicResponse(oai: Record<string, unknown>, requeste
   return out;
 }
 
-export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string): ReadableStream<Uint8Array> {
+export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string, maxBytes?: number): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let started = false;
   let finished = false;
@@ -192,12 +192,26 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
     emit("message_stop", { type: "message_stop" });
   };
   const reader = openAiStream.getReader();
-  const frames = sseFrames(reader);
+  let sawFinishReason = false;
+  const frames = sseFrames(reader, maxBytes);
+  function validateTools() {
+    for (const tool of toolAccByIndex.values()) {
+      try {
+        if (!tool.name || !tool.id) throw new Error();
+        JSON.parse(tool.args);
+      } catch {
+        void reader.cancel().catch(() => {});
+        throw new Error("incomplete_tool_stream");
+      }
+    }
+  }
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       while (out.length === 0) {
         const { done, value: block } = await frames.next();
         if (done) {
+          if (toolAccByIndex.size && !sawFinishReason) throw new Error("incomplete_tool_stream");
+          validateTools();
           startMessage();
           finishMessage();
           while (out.length > 0) controller.enqueue(out.shift()!);
@@ -208,6 +222,7 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") {
+            validateTools();
             startMessage();
             finishMessage();
             while (out.length > 0) controller.enqueue(out.shift()!);
@@ -217,6 +232,7 @@ export function openAiSseToAnthropicSse(openAiStream: ReadableStream<Uint8Array>
           }
           try {
             const delta = JSON.parse(payload) as { choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; finish_reason?: unknown; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }[] };
+            if (delta.choices?.[0]?.finish_reason) sawFinishReason = true;
             startMessage();
             const ch = delta.choices?.[0];
             if (ch && ch.finish_reason !== undefined) {

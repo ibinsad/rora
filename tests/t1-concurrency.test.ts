@@ -6,7 +6,8 @@ import { ollamaEngine } from '../src/adapters/routers/ollama';
 test('local_only T1 waits while SSE is active and does not dispatch an aborted queued request', async () => {
   const previous = process.env.RORA_T1_QUEUE_ENABLED;
   process.env.RORA_T1_QUEUE_ENABLED = 'true';
-  const guard = new T1ConcurrencyGuard({ leaseTtlMs: 5 });
+  // Exercise client abort independently from the now-active queued watchdog.
+  const guard = new T1ConcurrencyGuard({ leaseTtlMs: 0 });
   const gpuGuard = { getSnapshot: () => ({ effectiveState: 'IDLE', state: 'IDLE', isStale: false }) } as NonNullable<Parameters<typeof createApp>[0]>['gpuGuard'];
   let upstream!: ReadableStreamDefaultController<Uint8Array>;
   const firstFrame = new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
@@ -139,4 +140,36 @@ test('T1ConcurrencyGuard tryAcquire with default maxConcurrentT1=1 returns null 
   expect(guard.isSaturated()).toBe(true);
   const lease2 = guard.tryAcquire();
   expect(lease2).toBeNull();
+});
+
+test("TTL applies to both queue paths; zero disables the watchdog", async () => {
+  const guard = new T1ConcurrencyGuard({ leaseTtlMs: 20 });
+  const first = await guard.acquireQueued() as T1Lease;
+  const second = await guard.acquireQueued(undefined, 150);
+  expect(first.released).toBe(true);
+  expect(typeof second).toBe("object");
+  await Bun.sleep(50);
+  expect(guard.expirations()).toBe(2);
+  expect(guard.inFlight()).toBe(0);
+  const disabled = new T1ConcurrencyGuard({ leaseTtlMs: 0 });
+  const lease = await disabled.acquireQueued() as T1Lease;
+  await Bun.sleep(30);
+  expect(lease.released).toBe(false);
+  lease.release();
+});
+
+test("expired owner blocks queue through grace and recovers on late acknowledgement", async () => {
+  const guard = new T1ConcurrencyGuard({ leaseTtlMs: 20 });
+  const lease = guard.tryAcquire()!;
+  const signal = lease.bind();
+  const waiting = guard.acquireQueued(undefined, 1800);
+  await Bun.sleep(1100);
+  expect(signal.aborted).toBe(true);
+  expect(guard.closureSnapshot()).toEqual({ closing: 1, stalled: 1 });
+  expect(guard.waiting()).toBe(1);
+  lease.release();
+  const next = await waiting as T1Lease;
+  expect(guard.closureSnapshot()).toEqual({ closing: 0, stalled: 0 });
+  next.release();
+  expect(guard.inFlight()).toBe(0);
 });

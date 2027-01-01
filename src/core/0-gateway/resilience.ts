@@ -25,8 +25,9 @@ export interface RequestAbort {
 export function createRequestAbortSignal(clientSignal: AbortSignal | undefined, maxWallTimeMs: number): RequestAbort {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), maxWallTimeMs);
-  const onClient = () => controller.abort();
-  clientSignal?.addEventListener('abort', onClient, { once: true });
+  const onClient = () => controller.abort(clientSignal?.reason);
+  if (clientSignal?.aborted) onClient();
+  else clientSignal?.addEventListener('abort', onClient, { once: true });
   return {
     signal: controller.signal,
     dispose() {

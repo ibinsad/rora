@@ -109,7 +109,7 @@ export function openAiToResponsesResponse(oai: Record<string, unknown>, requeste
 
 /** Translate an OpenAI SSE stream into Responses API SSE events:
  * response.created -> response.output_text.delta ... -> response.completed. */
-export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string): ReadableStream<Uint8Array> {
+export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>, requestedModel: string, maxBytes?: number): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let started = false;
   let finished = false;
@@ -199,12 +199,26 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
   };
 
   const reader = openAiStream.getReader();
-  const frames = sseFrames(reader);
+  let sawFinishReason = false;
+  const frames = sseFrames(reader, maxBytes);
+  function validateTools() {
+    for (const tool of fnAccByKey.values()) {
+      try {
+        if (!tool.name || !tool.id) throw new Error();
+        JSON.parse(tool.args);
+      } catch {
+        void reader.cancel().catch(() => {});
+        throw new Error("incomplete_tool_stream");
+      }
+    }
+  }
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       while (out.length === 0) {
         const { done, value: block } = await frames.next();
         if (done) {
+          if (fnAccByKey.size && !sawFinishReason) throw new Error("incomplete_tool_stream");
+          validateTools();
           startResponse();
           finishResponse();
           while (out.length > 0) controller.enqueue(out.shift()!);
@@ -215,6 +229,7 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") {
+            validateTools();
             startResponse();
             finishResponse();
             while (out.length > 0) controller.enqueue(out.shift()!);
@@ -223,7 +238,8 @@ export function openAiSseToResponsesSse(openAiStream: ReadableStream<Uint8Array>
             return;
           }
           try {
-            const delta = JSON.parse(payload) as { usage?: unknown; choices?: { delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: unknown }[] };
+            const delta = JSON.parse(payload) as { usage?: unknown; choices?: { finish_reason?: unknown; delta?: { content?: unknown; reasoning_content?: unknown; tool_calls?: { index?: number; id?: string; function?: { name?: unknown; arguments?: unknown } }[] }; usage?: unknown }[] };
+            if (delta.choices?.[0]?.finish_reason) sawFinishReason = true;
             startResponse();
             upstreamUsage = { ...upstreamUsage, ...usageFields(delta.choices?.[0]?.usage), ...usageFields(delta.usage) };
             const c = delta.choices?.[0]?.delta?.content;

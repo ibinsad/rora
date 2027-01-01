@@ -86,3 +86,16 @@ test("think tags split across 3 deltas reassemble correctly", () => {
   // The reasoning_content should contain "ok" after the think tag
   expect(all).toContain("ok");
 });
+
+test("pending bound counts UTF-8 bytes per message, not chunks", () => {
+  for (const n of [65535, 65536, 65537]) {
+    const norm = createSseNormalizer();
+    const wire = enc("é" + "x".repeat(n - 2));
+    expect(wire.byteLength).toBe(n);
+    norm.feed(wire.subarray(0, 1));
+    norm.feed(wire.subarray(1));
+    expect(norm.overflow()).toBe(n > 65536);
+  }
+  const multi = createSseNormalizer();
+  expect(multi.feed(enc(("x".repeat(40000) + "\r\n\r\n").repeat(2)))).toHaveLength(2);
+});

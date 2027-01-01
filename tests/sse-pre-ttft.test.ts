@@ -64,6 +64,10 @@ for (const action of ['close','abort','error','cancel']) test(`T1 replay and rel
     else if (action === 'cancel') await reader.cancel();
     else if (action === 'error') { upstream.error(new Error('late')); await reader.read().catch(() => undefined); }
     else { upstream.enqueue(encoder.encode(good)); upstream.close(); expect(decoder.decode((await reader.read()).value)).toBe(good); expect((await reader.read()).done).toBe(true); }
+    if (action === 'abort' || action === 'cancel') {
+      expect(upstream.desiredSize).toBe(0); // cancellation requested before lease release
+      await Bun.sleep(0);
+    }
     expect(guard.inFlight()).toBe(0);
     expect(urls).toHaveLength(1);
   });

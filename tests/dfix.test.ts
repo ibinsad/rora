@@ -160,3 +160,34 @@ test("SSE: oversize frame after the first valid frame is rejected and upstream c
     expect(cancelled).toBe(true);
   }
 });
+
+test("both bridges enforce configured event bytes across split CRLF and parallel tools", async () => {
+  for (const translate of [openAiSseToAnthropicSse, openAiSseToResponsesSse]) {
+    for (const n of [262143, 262144, 262145]) {
+      const make = (pad: string) => "data: " + JSON.stringify({ choices: [{ delta: { tool_calls:
+        [0, 1].map(index => ({ index, id: `tool_${index}`, function: { name: "run", arguments: JSON.stringify({ text: index ? "é" : pad }) } })) } }] });
+      const event = make("a".repeat(n - Buffer.byteLength(make(""))));
+      expect(Buffer.byteLength(event)).toBe(n);
+      const bytes = new TextEncoder().encode(event + "\r\n\r\ndata: [DONE]\n\n");
+      let i = 0;
+      const source = new ReadableStream<Uint8Array>({ pull(c) {
+        if (i === bytes.length) return c.close();
+        const end = i < n ? Math.min(n, i + 1021) : i + 1;
+        c.enqueue(bytes.subarray(i, end)); i = end;
+      }});
+      const text = new Response(translate(source, "probe", 262144)).text();
+      if (n > 262144) await expect(text).rejects.toThrow("256 KiB");
+      else { const result = await text; expect(result).toContain("tool_0"); expect(result).toContain("tool_1"); }
+    }
+  }
+});
+
+test("partial arguments never complete on EOF or DONE", async () => {
+  for (const translate of [openAiSseToAnthropicSse, openAiSseToResponsesSse]) {
+    for (const tail of ["", "data: [DONE]\n\n"]) {
+      const event = { choices: [{ delta: { tool_calls: [{ index: 0, id: "x", function: { name: "run", arguments: "{" } }] } }] };
+      const source = new Response(`data: ${JSON.stringify(event)}\n\n${tail}`).body!;
+      await expect(new Response(translate(source, "probe")).text()).rejects.toThrow("incomplete_tool_stream");
+    }
+  }
+});

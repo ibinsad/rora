@@ -11,7 +11,7 @@ import { z } from "zod";
 import { classifyL0, detectL0, type PlanRequest } from "./core/2-planner/classifier";
 import type { DirectorMode } from "./core/contracts";
 import { recordTrace, getTraces, pushSnapshot, getSnapshots, type TraceStep } from "./core/4-telemetry/store";
-import { TRANSLATED_DONE } from "./adapters/sse-frames";
+import { sseLimit, TRANSLATED_DONE } from "./adapters/sse-frames";
 import { QuotaGuard } from "./core/quota/quota-guard";
 import { LiveCounters } from "./core/4-telemetry/live-counters";
 import { runEvals } from "./core/4-telemetry/evals";
@@ -348,6 +348,7 @@ export function headerSafe(value: string): string {
 }
 
 export function createApp(deps: AppDeps = {}) {
+  const eventBytes = sseLimit(process.env.RORA_SSE_MAX_EVENT_BYTES);
   const app = new Hono();
   const maxInFlight = Math.max(0, Math.floor(deps.maxInFlightTotal ?? 64));
   let inFlight = 0;
@@ -361,7 +362,7 @@ export function createApp(deps: AppDeps = {}) {
       active_leases: t1Guard.inFlight(), waiting: t1Guard.waiting(), open_streams: openStreams,
       pending_reservations: pendingReservations,
       unreconciled_reservations: Math.max(0, (quota?.openReservations() ?? 0) - pendingReservations),
-      oldest_request_ms: Math.floor(now - oldest), lease_expirations: t1Guard.expirations(),
+      oldest_request_ms: Math.floor(now - oldest), lease_expirations: t1Guard.expirations(), t1_closure: t1Guard.closureSnapshot(),
       duplicate_finalizations: duplicateFinalizations,
     };
   };
@@ -1509,20 +1510,25 @@ export function createApp(deps: AppDeps = {}) {
       let dispose: (() => void) | undefined;
       const legCleanup = new Map<HedgeLeg, (reason?: unknown) => void>();
       let preTtftExpired = false;
+      let closing: Promise<void> | undefined;
       const finishAttempt = () => {
         if (attemptFinished) { duplicateFinalizations++; return; }
         attemptFinished = true;
+        const release = () => {
+          try { if (vramReservationId !== null) gpuGuard.release(vramReservationId); }
+          finally { t1Lease?.release(); }
+        };
         try {
           if (!transferred) for (const cancel of legCleanup.values()) cancel();
           dispose?.();
-          if (vramReservationId !== null) gpuGuard.release(vramReservationId);
         } finally {
-          t1Lease?.release();
+          if (closing) void closing.then(release);
+          else release();
         }
       };
       try {
         if (tier === "T1" && t1QueueEnabled) {
-          const admission = await t1Guard.acquireQueued(c.req.raw.signal);
+          const admission = await t1Guard.acquireQueued(c.req.raw.signal, Math.min(30_000, budget.remainingMs()));
           if (typeof admission !== "string") t1Lease = admission;
           if (admission === "aborted" || c.req.raw.signal.aborted) {
             receipts.finish?.("retry");
@@ -1549,7 +1555,9 @@ export function createApp(deps: AppDeps = {}) {
             return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
           }
         }
-        const abort = createRequestAbortSignal(c.req.raw.signal, attemptBudgetMs());
+        if (budget.remainingMs() <= 0) throw new Error("dispatch_budget:deadline");
+        const ownerSignal = t1Lease ? AbortSignal.any([c.req.raw.signal, t1Lease.bind()]) : c.req.raw.signal;
+        const abort = createRequestAbortSignal(ownerSignal, attemptBudgetMs());
         attemptSignal = abort.signal;
         dispose = () => abort.dispose();
         const {payload, appliedEffort} = normalizeProviderPayload(generation, { tier, providerKind: providerLabel, effectiveEffort });
@@ -1599,7 +1607,11 @@ export function createApp(deps: AppDeps = {}) {
             clearTimeout(timer);
             upstream.abort();
             const state = legStates.get(leg);
-            if (state?.reader) void state.reader.cancel(reason).catch(() => {});
+            if (state?.reader) {
+              t1Lease?.beginClose();
+              const settled = state.reader.cancel(reason).catch(() => {});
+              if (t1Lease) closing = settled;
+            }
             else if (state) state.cancelled = true;
           };
           legCleanup.set(leg, cleanup);
@@ -1642,7 +1654,7 @@ export function createApp(deps: AppDeps = {}) {
           // reasoning-tag family with an active effort; raw byte-exact
           // passthrough otherwise.
           if (needsReasoningRewrite({ model: resolvedModel, provider: providerLabel, effort: effectiveEffort })) {
-            reader = createNormalizingReader(reader, { maxBufferBytes: deps.maxPreTtftBytes ?? 65536 }) as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+            reader = createNormalizingReader(reader, { maxBufferBytes: eventBytes }) as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           }
           const legState = legStates.get(leg)!;
           legState.reader = reader;
@@ -2005,6 +2017,14 @@ export function createApp(deps: AppDeps = {}) {
         return c.json({ error: { message: msg || "Upstream unavailable", type: "upstream_error", code } }, finalStatus as ContentfulStatusCode);
       } finally {
         if (!transferred && !attemptFinished) finishAttempt();
+        if (!transferred && closing) {
+          // Give cancellation a bounded chance to settle before fallback.
+          // Timeout never releases the lease: the closure fence stays active.
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, Math.min(1000, budget.remainingMs()));
+            void closing!.then(() => { clearTimeout(timer); resolve(); });
+          });
+        }
       }
     }
     if (cascadeFromIndex >= 0) return cascadeExhausted();
@@ -2082,7 +2102,7 @@ export function createApp(deps: AppDeps = {}) {
 
     if (body.stream === true && up.body) {
       recordSpan("post_v1_responses", { "http.status_code": up.status }, performance.now() - t0);
-      return new Response(openAiSseToResponsesSse(up.body as unknown as ReadableStream<Uint8Array>, requestedModel), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
+      return new Response(openAiSseToResponsesSse(up.body as unknown as ReadableStream<Uint8Array>, requestedModel, eventBytes), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
     }
 
     const json = (await up.json()) as Record<string, unknown>;
@@ -2134,7 +2154,7 @@ export function createApp(deps: AppDeps = {}) {
       return c.json({ type: "error", error: { type: "api_error", message } }, up.status as ContentfulStatusCode, roraHeaders);
     }
     if (rawBody.stream === true && up.body) {
-      return new Response(openAiSseToAnthropicSse(up.body, requestedModel), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
+      return new Response(openAiSseToAnthropicSse(up.body, requestedModel, eventBytes), { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-store", ...roraHeaders } });
     }
     const json = (await up.json()) as Record<string, unknown>;
     return c.json(openAiToAnthropicResponse(json, requestedModel), 200, roraHeaders);

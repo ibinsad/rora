@@ -1,3 +1,5 @@
+import { EventBuffer, SseOverflowError } from "../../adapters/sse-frames";
+
 /**
  * Incremental SSE normalizer + reasoning translator (Commit 5, Milestone B).
  *
@@ -193,8 +195,7 @@ export function consumeReasoning(content: string, state: TranslateState): { cont
  * 64 KiB pending-message cap. Used when no reasoning rewrite is active.
  */
 export function createSseNormalizer(opts: SseNormalizerOptions = {}): SseNormalizer {
-  const maxBufferBytes = opts.maxBufferBytes ?? 65536; // 64 KiB
-  let buffer = "";
+  const frames = new EventBuffer(opts.maxBufferBytes);
   let overflowed = false;
   let committed = false;
   let ttftFired = false;
@@ -218,22 +219,26 @@ export function createSseNormalizer(opts: SseNormalizerOptions = {}): SseNormali
 
   return {
     feed(chunk) {
-      buffer += decoder.decode(chunk, { stream: true });
-      if (buffer.length > maxBufferBytes) {
+      if (overflowed) return [];
+      const result: Uint8Array[] = [];
+      try {
+        for (const { raw, body } of frames.feed(chunk)) {
+          scan(decoder.decode(raw.subarray(0, body)));
+          result.push(raw);
+        }
+      } catch (error) {
+        if (!(error instanceof SseOverflowError)) throw error;
         overflowed = true;
         return [];
       }
-      const { msgs, rest } = extractCompleteMessages(buffer);
-      buffer = rest;
-      for (const m of msgs) scan(m.body);
-      return msgs.map((m) => encoder.encode(m.raw));
+      return result;
     },
     flush() {
-      const tail = buffer;
-      buffer = "";
-      if (tail.length === 0) return [];
-      scan(tail);
-      return [encoder.encode(tail)];
+      if (overflowed) return [];
+      const tail = frames.flush();
+      if (!tail.length) return [];
+      scan(decoder.decode(tail));
+      return [tail];
     },
     overflow() {
       return overflowed;
@@ -272,6 +277,8 @@ export function createNormalizingReader(
   opts: SseNormalizerOptions = {},
 ): WebReadableStreamDefaultReader {
   const inner = createSseNormalizer(opts);
+  let cancellation: Promise<void> | undefined;
+  const cancel = (reason?: unknown) => cancellation ??= Promise.resolve(reader.cancel?.(reason)).then(() => {});
   const state = createTranslateState();
   let queue: Uint8Array[] = [];
   let done = false;
@@ -315,15 +322,15 @@ export function createNormalizingReader(
     async read() {
       await pump();
       if (overflowed) {
-        throw new Error("sse_normalizer_overflow");
+        const error = new SseOverflowError(opts.maxBufferBytes ?? 65536, "sse_normalizer_overflow: ");
+        void cancel(error).catch(() => {});
+        throw error;
       }
       const value = queue.shift();
       if (value === undefined && done) return { done: true } as const;
       return { done: false, value } as const;
     },
-    async cancel(reason) {
-      await reader.cancel?.(reason);
-    },
+    cancel,
     releaseLock() {
       reader.releaseLock?.();
     },

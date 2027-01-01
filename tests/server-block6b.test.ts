@@ -29,9 +29,9 @@ const done = 'data: [DONE]\n\n';
 const chat = '/v1/chat/completions';
 const messages = '/v1/messages';
 
-function fixture(limit = 1) {
+function fixture(limit = 1, leaseTtlMs?: number) {
   const gpuGuard = new GpuGuard({});
-  const t1 = new T1ConcurrencyGuard({ maxConcurrentT1: 4 });
+  const t1 = new T1ConcurrencyGuard({ maxConcurrentT1: 4, leaseTtlMs });
   const snapshot = gpuGuard.getSnapshot();
   gpuGuard.getSnapshot = () => ({ ...snapshot, state: "IDLE", effectiveState: "IDLE", isStale: false });
   const app = createApp({ ollama: ollamaEngine, gpuGuard, t1Guard: t1, maxInFlightTotal: limit,
@@ -131,6 +131,9 @@ for (const abort of [true, false]) {
     expect((await gauges()).oldest_request_ms).toBeGreaterThan(0);
     if (abort) client.abort();
     else await reader.cancel();
+    // Transport cancellation starts synchronously; accounting follows settlement.
+    expect(up.stats.cancels).toBe(1);
+    await Bun.sleep(0);
     expect(await gauges()).toMatchObject({ active_leases: 0, open_streams: 0, oldest_request_ms: 0 });
     expect(up.stats.signal?.aborted).toBe(true);
     expect(up.stats.cancels).toBe(1);
@@ -176,3 +179,38 @@ for (const stream of [false, true]) {
     idle();
   });
 }
+
+test("watchdog aborts the upstream and fences T1 until delayed local cancellation settles", async () => {
+  const { post, idle, t1 } = fixture(2, 45);
+  let close!: () => void;
+  const barrier = new Promise<void>(resolve => { close = resolve; });
+  let upstream: AbortSignal | undefined;
+  using fetch = spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    upstream = init?.signal ?? undefined;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(ctrl) { ctrl.enqueue(new TextEncoder().encode(frame)); },
+      cancel() { return barrier; },
+    }));
+  });
+  const reader = (await post()).body!.getReader();
+  await reader.read();
+  try {
+    await Bun.sleep(85);
+    expect(upstream?.aborted).toBe(true);
+    expect(t1.inFlight()).toBe(1);
+    expect(t1.tryAcquire()).toBeNull();
+    await expect(reader.read()).rejects.toThrow("lease_expired");
+  } finally { close(); await reader.cancel().catch(() => {}); }
+  await Bun.sleep(5);
+  idle();
+  t1.tryAcquire()!.release();
+});
+
+test("SSE startup rejects invalid units, range and non-integral limits", () => {
+  const key = "RORA_SSE_MAX_EVENT_BYTES";
+  saved.set(key, process.env[key]);
+  for (const invalid of ["", "0", "-1", "1.5", "64KiB", "1e4", "262145"]) {
+    process.env[key] = invalid;
+    expect(() => createApp()).toThrow(key);
+  }
+});

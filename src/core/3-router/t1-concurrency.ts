@@ -1,17 +1,7 @@
-/**
- * T1ConcurrencyGuard — lease sincrono, idempotente e stream-safe per il tier T1
- * (local_gpu / LM Studio) del router v0.6 (Blocco 4).
- *
- * Contratto T1Lease (uno shared finalize):
- * - stato interno `released = false` per ogni lease;
- * - UNA sola funzione condivisa finalize(expired: boolean): se released già true ritorna no-op;
- *   altrimenti imposta released = true, clearTimeout(timer), decrementa active = Math.max(0, active-1),
- *   e se expired invoca onLeaseExpired?.();
- * - sia lease.release() sia il callback del watchdog chiamano finalize(...).
- * - Il timer watchdog chiama sempre .unref?.().
- */
-
+/** Unowned leases expire directly. Bound attempts release only after local closure. */
 export interface T1Lease {
+  bind(): AbortSignal;
+  beginClose(): void;
   release(): void;
   finalize(expired: boolean): void;
   readonly released: boolean;
@@ -52,7 +42,13 @@ export class T1ConcurrencyGuard {
   }
 
   isSaturated(): boolean {
-    return this.active >= this.maxConcurrent;
+    return this.closing > 0 || this.active >= this.maxConcurrent;
+  }
+
+  private closing = 0;
+  private stalled = 0;
+  closureSnapshot() {
+    return { closing: this.closing, stalled: this.stalled };
   }
 
   private expiredCount = 0;
@@ -64,12 +60,12 @@ export class T1ConcurrencyGuard {
   }
 
   tryAcquire(): T1Lease | null {
-    return this.isSaturated() || this.queue.length > 0 ? null : this.take(true);
+    return this.isSaturated() || this.queue.length > 0 ? null : this.take();
   }
 
   acquireQueued(signal?: AbortSignal, queueTimeoutMs = 30_000): Promise<T1Admission> {
     if (signal?.aborted) return Promise.resolve("aborted");
-    if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take(false));
+    if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take());
     if (this.maxConcurrent === 0 || this.queue.length >= 3) return Promise.resolve("full");
     return new Promise<T1Admission>(resolve => {
       const remove = () => {
@@ -81,7 +77,7 @@ export class T1ConcurrencyGuard {
         return true;
       };
       const abort = () => { if (remove()) resolve("aborted"); };
-      const admit = () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take(false)); };
+      const admit = () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take()); };
       const timer = setTimeout(() => { if (remove()) resolve("timeout"); }, queueTimeoutMs);
       timer.unref?.();
       this.queue.push(admit);
@@ -89,33 +85,54 @@ export class T1ConcurrencyGuard {
     });
   }
 
-  private take(watchdog: boolean): T1Lease {
-    this.active += 1;
-    let released = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const releaseOnce = (expired: boolean): void => {
-      if (released) return;
-      released = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      this.active = Math.max(0, this.active - 1);
-      while (!this.isSaturated() && this.queue.length) this.queue[0]!();
-      if (expired) {
-        this.expiredCount++;
-        this.onLeaseExpired?.();
-      }
+  private take(): T1Lease {
+    this.active++;
+    let released = false, closing = false, stalled = false, expired = false;
+    let owner: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const beginClose = () => {
+      if (closing || released) return;
+      closing = true;
+      this.closing++;
+      clearTimeout(timer);
+      // Fail closed after grace. Late acknowledgement clears the fence;
+      // otherwise drain and restart after checking the backend out of band.
+      timer = setTimeout(() => { stalled = true; this.stalled++; }, 1000);
+      timer.unref?.();
     };
-    if (watchdog && this.leaseTtlMs > 0) {
-      timer = setTimeout(() => releaseOnce(true), this.leaseTtlMs);
+    const finalize = (expiry: boolean) => {
+      if (released || (expiry && (expired || closing))) return;
+      if (expiry) {
+        expired = true;
+        this.expiredCount++;
+        if (owner) {
+          beginClose();
+          owner.abort(new Error("lease_expired"));
+          this.onLeaseExpired?.();
+          return;
+        }
+      }
+      released = true;
+      clearTimeout(timer);
+      if (closing) this.closing--;
+      if (stalled) this.stalled--;
+      this.active--;
+      while (!this.isSaturated() && this.queue.length) this.queue[0]!();
+      if (expiry) this.onLeaseExpired?.();
+    };
+    if (this.leaseTtlMs > 0) {
+      timer = setTimeout(() => finalize(true), this.leaseTtlMs);
       timer.unref?.();
     }
-    const lease: T1Lease = {
+    return {
       get released() { return released; },
-      release(): void { releaseOnce(false); },
-      finalize: releaseOnce,
+      bind() {
+        if (released || closing) throw new Error("lease_expired");
+        return (owner ??= new AbortController()).signal;
+      },
+      beginClose,
+      release: () => finalize(false),
+      finalize,
     };
-    return lease;
   }
 }
