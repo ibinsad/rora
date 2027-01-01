@@ -70,6 +70,24 @@ test('queued T1 admits in FIFO order, rejects overflow and removes an aborted wa
   expect(guard.inFlight()).toBe(0);
 });
 
+test('waiter aborted at the handoff instant consumes no slot and wakes the next waiter', async () => {
+  const guard = new T1ConcurrencyGuard({ leaseTtlMs: 0 });
+  const active = guard.tryAcquire()!;
+  const abortA = new AbortController();
+  const waiterA = guard.acquireQueued(abortA.signal, 200);
+  const waiterB = guard.acquireQueued(undefined, 200);
+  // Abort fires in the same tick as the promotion: A must resolve 'aborted'
+  // without consuming the active slot, and B must be admitted immediately.
+  abortA.abort();
+  active.release();
+  expect(await waiterA).toBe('aborted');
+  const leaseB = await waiterB;
+  expect(typeof leaseB).toBe('object');
+  expect(guard.inFlight()).toBe(1);
+  (leaseB as T1Lease).release();
+  expect(guard.inFlight()).toBe(0);
+});
+
 test('T1ConcurrencyGuard inFlight/isSaturated/snapshot', () => {
   const guard = new T1ConcurrencyGuard({ maxConcurrentT1: 1 });
   expect(guard.inFlight()).toBe(0);
