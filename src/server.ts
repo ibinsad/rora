@@ -35,6 +35,8 @@ import {
   normalizeProfileRequest,
   canonicalExcludeFamily,
   selectTarget,
+  describeResolution,
+  type ResolutionTarget,
   familyOf,
   type ProfileId,
   type SelectableTarget,
@@ -390,6 +392,7 @@ export function createApp(deps: AppDeps = {}) {
   const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
   const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
   const t1QueueEnabled = process.env.RORA_T1_QUEUE_ENABLED === "true";
+  const unifiedResolver = process.env.RORA_UNIFIED_RESOLVER === "true";
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
   const liveCounters = new LiveCounters();
@@ -554,6 +557,55 @@ export function createApp(deps: AppDeps = {}) {
     return c.json({ object: "list", data: dedup });
   });
 
+  const localEngineName = (deps.ollama ?? ollamaEngine).name;
+  const semanticEngineName = (deps.semanticRouter ?? semanticRouterEngine).name;
+  const physicalProfileProvider = (target: DispatchTarget, privateRequest: boolean) =>
+    target.cloud?.provider ?? (privateRequest || target.billing === "local" || !process.env.SEMANTIC_ROUTER_URL ? localEngineName : semanticEngineName);
+  const profileSnapshot = (plan: ReturnType<typeof classify>, gpuModel: string, gpuState: GpuState, vramBlocked: boolean, privateRequest: boolean, nowMs: number) =>
+    buildSelectableTargets({ principalModel: resolveUpstreamModel("rora-auto", plan.path), localModel: gpuModel,
+      principalProvider: (plan.target?.provider ?? "ollama").toLowerCase(), gpuState })
+      .filter(target => !(vramBlocked && target.billing === "local" && target.id === gpuModel))
+      .map(target => {
+        const engine = target.cloud ? `cloud:${target.cloud.provider}` : physicalProfileProvider(target, privateRequest);
+        const remaining = rateCooldown.remainingMs(engine);
+        return { ...target, ...(unifiedResolver && breakers.get(engine)?.peek() === false ? { ready: false } : {}),
+          ...(remaining > 0 ? { cooldown429UntilMs: nowMs + remaining } : {}) };
+      });
+  const profileSelection = (profile: ProfileId, privacy: SelectionQuery["privacy"], excludeFamily: string | null,
+    effort: Parameters<typeof gateEffort>[0], header: (name: string) => string | undefined) => {
+    const contract = inventory.getProfiles().profiles.find(p => p.id === profile) ?? null;
+    const gated = gateEffort(effort, contract);
+    const cap = header("X-Rora-Max-Cost-Microusd");
+    const query: SelectionQuery = { profile, privacy, excludeFamily, paygExplicitlyAllowed: header("X-Rora-Allow-Payg") === "true",
+      maxCostUsd: cap !== undefined && Number.isFinite(Number(cap)) ? Number(cap) / 1e6 : undefined,
+      tierFloor: contract?.tier_floor, requiredCapabilities: contract?.require_capabilities,
+      effort: gated.effort, nowMs: Date.now() };
+    return { contract, gated, query };
+  };
+  const physicalKey = (tier: string, provider: string, model: string) => JSON.stringify([tier, provider, model]);
+  const rankProfile = (base: DispatchTarget, alternatives: readonly DispatchTarget[], query: SelectionQuery,
+    privateRequest: boolean, affinity: ReturnType<typeof stickyRouter.peek>) => {
+    const provider = (target: DispatchTarget) => physicalProfileProvider(target, privateRequest);
+    const usable = alternatives.filter(target => target.billing === base.billing &&
+      breakers.get(target.cloud ? `cloud:${target.cloud.provider}` : provider(target))?.peek() !== false);
+    const score = (target: DispatchTarget) => ewmaScorer.score(provider(target), target.id);
+    const remembered = affinity && usable.find(target =>
+      affinity.targetId === physicalKey(`T${target.tier}`, provider(target), target.id)
+      && (!optimizations.ewma_scorer || !score(target).degraded)
+      && stickyRouter.admissible(affinity, { ...target, capabilities: [...target.capabilities] }, query));
+    const ranked = optimizations.ewma_scorer ? usable.filter(target => target.tier === base.tier).sort((a, b) => {
+      const x = score(a), y = score(b);
+      return Number(x.degraded) - Number(y.degraded)
+        || (x.samples > 0 && y.samples > 0 ? y.successRate - x.successRate || (x.ttftMs && y.ttftMs ? x.ttftMs - y.ttftMs : 0) : 0);
+    }) : [];
+    return { winner: remembered || ranked[0] || base, remembered: Boolean(remembered) };
+  };
+  const publicTarget = (target: DispatchTarget, privateRequest: boolean): ResolutionTarget => ({
+    provider: physicalProfileProvider(target, privateRequest), model: target.id,
+    tier: target.tier === 0 ? "T0" : target.tier === 1 ? "T1" : "T2",
+    billingClass: target.billing === "local" || target.billing === "free" ? target.billing : target.cloud ? "paid" : "unknown",
+  });
+
   app.post("/v1/plan", async (c) => {
     const t0 = performance.now();
     let body: PlanRequest;
@@ -615,7 +667,80 @@ export function createApp(deps: AppDeps = {}) {
         }
       }
       const reasons = peekRejectionReasons(body, raw, engineName, predictedModel, plan.path, vramEstimate);
+      let resolved: ReturnType<typeof describeResolution> | undefined;
+      if (unifiedResolver) {
+        const model = typeof raw.model === "string" ? raw.model : undefined;
+        const normalized = normalizeProfileRequest(model);
+        if (normalized.error) return c.json({ error: { code: "unknown_profile" } }, 400);
+        const profile = normalized.profile;
+        const parsedEffort = resolveReasoningEffort(raw);
+        if (!parsedEffort.ok) return c.json({ error: { code: parsedEffort.code, message: parsedEffort.message } }, 400);
+        const effort = parsedEffort.effort;
+        const previewPlan = { ...plan, path: classifyL1(plan, body.prompt, 1).recommendedPath };
+        const snap = gpuGuard.getSnapshot();
+        const gpuState = snap.effectiveState ?? snap.state;
+        const binding = routing.tiers.local_gpu.binding;
+        const gpuModel = binding !== "auto" && (!binding.provider || binding.provider === localEngineName)
+          ? binding.model : resolveUpstreamModel("rora-fast", previewPlan.path);
+        const localModel = profile ? gpuModel : resolveUpstreamModel(model, previewPlan.path);
+        const spec = routing.vram_models?.[localModel];
+        const bytes = optimizations.vram_guard && spec && Object.hasOwn(routing.vram_models!, localModel)
+          ? gpuGuard.estimateRequestBytes({ weightsMb: spec.weights_nonresident_mb,
+            kvIncrementalTokens: Buffer.byteLength(JSON.stringify({ ...raw, messages: [{ role: "user", content: body.prompt }], prompt: undefined })) + Number(process.env.RORA_LLM_MAX_TOKENS ?? 2048),
+            kvBytesPerToken: spec.kv_bytes_per_token, kvQuantFactor: spec.kv_quant_factor,
+            loraNonResidentMb: spec.lora_nonresident_mb, workspaceBytes: spec.workspace_bytes }) : null;
+        const insufficient = bytes !== null && gpuState === "IDLE" && !snap.isStale && !gpuGuard.checkCapacity(bytes).ok;
+        const local = body.local_only === true || plan.privacy === "local_only";
+        const vault = VAULT_RE.test(body.prompt);
+        const privateRequest = local || vault || plan.privacy !== "passthrough" || profile === "rora:autofrontiergpu";
+        const privacy = plan.privacy === "passthrough" ? "open" : plan.privacy;
+        const tier = resolveTierSynchronous(model, { path: previewPlan.path, privacy, reasoning_effort: effort ?? undefined }, gpuState,
+          { privacy, explicitEffort: effort ?? undefined, t1QueueEnabled, allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true" }, snap.isStale === true, t1Guard.isSaturated(), insufficient);
+        const host = (process.env.OLLAMA_URL ?? "http://127.0.0.1:11434").trim();
+        let localEgressBlocked = false;
+        if (local && host.toLowerCase() !== "none") { try { assertLoopbackUrl(host); } catch { localEgressBlocked = true; } }
+        if (localEgressBlocked || tier.blockReason || tier.privacyGuard?.startsWith("blocked")) {
+          resolved = describeResolution(null, localEgressBlocked ? "local_only_egress_blocked" : tier.blockReason ?? tier.privacyGuard ?? "blocked");
+        } else if (profile) {
+          const exclude = c.req.header("X-Rora-Exclude-Family");
+          const family = exclude !== undefined || profile === "rora:verify" ? canonicalExcludeFamily(exclude ?? null) : null;
+          if (family && !family.ok) return c.json({ error: { code: "invalid_exclude_family" } }, 400);
+          const { query } = profileSelection(profile, local || vault || profile === "rora:autofrontiergpu" ? "local_only" : privacy === "redact" ? "redact" : "none",
+            family?.value ?? null, effort, name => c.req.header(name));
+          const outcome = selectTarget(query, profileSnapshot(previewPlan, gpuModel, snap.isStale ? "UNKNOWN" : gpuState, insufficient, privateRequest, query.nowMs));
+          if (outcome.kind === "selected") {
+            const scope = raw.app_id === undefined && c.req.header("authorization") === undefined && c.req.header("x-rora-key") === undefined ? "anonymous" : null;
+            const partition = optimizations.sticky_router && scope !== null
+              ? stickyRouter.partition(query.privacy === "local_only" ? "local_only" : plan.privacy, profile, activeContract().generation, scope) : null;
+            const routeKey = deriveStickyKey({ sessionId: c.req.header("x-rora-session-id") ?? (typeof raw.session_id === "string" ? raw.session_id : null),
+              promptCacheKey: typeof raw.prompt_cache_key === "string" ? raw.prompt_cache_key : null,
+              system: "[]", tools: [], firstUserMessage: body.prompt }).key;
+            const remembered = partition && routeKey ? stickyRouter.peek(partition, routeKey) : undefined;
+            const { winner } = rankProfile(outcome.target, outcome.available, query, privateRequest, remembered);
+            resolved = describeResolution(publicTarget(winner, privateRequest), "profile_contract",
+              outcome.available.filter(target => target !== winner).map(target => publicTarget(target, privateRequest)),
+              optimizations.ewma_scorer && ewmaScorer.score(physicalProfileProvider(winner, privateRequest), winner.id).degraded);
+          } else {
+            resolved = describeResolution(null, outcome.kind === "no_route" ? outcome.code : outcome.kind, [], false, outcome.kind === "cooldown_429" ? outcome.retryAfterSec : undefined);
+          }
+        } else {
+          const cloud = resolveCloudTarget(model);
+          const target = !privateRequest && cloud.kind === "ready" ? cloud.target : undefined;
+          const fallback = privateRequest && cloud.kind !== "none";
+          const semantic = !privateRequest && Boolean(process.env.SEMANTIC_ROUTER_URL);
+          const provider = target?.provider ?? (semantic ? semanticEngineName : localEngineName);
+          const engine = target ? `cloud:${target.provider}` : provider;
+          const retry = rateCooldown.remainingMs(engine);
+          const reason = fallback ? "privacy_fallback_local" : tier.routeReason;
+          resolved = insufficient || (!privateRequest && cloud.kind === "missing_key") || breakers.get(engine)?.peek() === false || retry > 0
+            ? describeResolution(null, insufficient ? "local_vram_insufficient" : retry > 0 ? "cooldown_429" : "target_unavailable", [], false, retry > 0 ? Math.ceil(retry / 1000) : undefined)
+            : describeResolution({ provider, model: target?.model ?? (fallback ? resolveUpstreamModel("rora-auto", previewPlan.path) : tier.selectedModel ?? localModel),
+              tier: target || tier.tier === "T3" ? "T2" : local ? "T1" : tier.tier,
+              billingClass: target ? target.model.endsWith(":free") ? "free" : "unknown" : semantic ? "unknown" : "local" }, reason, [], fallback);
+        }
+      }
       return c.json({
+        ...resolved,
         profile: plan.path,
         predictedTarget: plan.target,
         stickyHit: stickyEntry !== undefined,
@@ -923,10 +1048,8 @@ export function createApp(deps: AppDeps = {}) {
     const affinity = stickyPartition && stickyKey ? stickyRouter.get(stickyPartition, stickyKey) : undefined;
     let profileAffinity = false;
     const physicalKey = (tier: string, provider: string, model: string) => JSON.stringify([tier, provider, model]);
-    const localEngineName = (deps.ollama ?? ollamaEngine).name;
-    const semanticEngineName = (deps.semanticRouter ?? semanticRouterEngine).name;
-    const targetProvider = (target: DispatchTarget) => target.cloud?.provider ?? (privateRequest || target.billing === "local" || !process.env.SEMANTIC_ROUTER_URL ? localEngineName : semanticEngineName);
-    const targetEngineName = (target: DispatchTarget) => target.cloud ? `cloud:${target.cloud.provider}` : targetProvider(target);
+    const targetProvider = (target: DispatchTarget) => physicalProfileProvider(target, privateRequest);
+    let dispatchProfileQuery: SelectionQuery | undefined;
     if (normalizedProfileModel.profile) {
       const profileId = normalizedProfileModel.profile;
       // X-Rora-Exclude-Family: validated at ingress; never invented by the selector.
@@ -939,31 +1062,14 @@ export function createApp(deps: AppDeps = {}) {
         }
         excludeFamily = canonical.value;
       }
-      profileContract = inventory.getProfiles().profiles.find((p) => p.id === profileId) ?? null;
-      // Pre-dispatch effort gate: supported_efforts / min / max / allow_client_override /
-      // on_unsupported_target, applied before target selection so the clamped
-      // effort drives exclusion too.
-      gatedEffort = gateEffort(effortResolution.effort, profileContract);
-      const profileQuery: SelectionQuery = {
-        profile: profileId,
-        privacy: localOnlyRequest || vaultRequest || gpuOnlyProfile ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
-        excludeFamily,
-        paygExplicitlyAllowed: c.req.header("X-Rora-Allow-Payg") === "true",
-        maxCostUsd: e4MaxCostMicrousd !== undefined && Number.isFinite(Number(e4MaxCostMicrousd)) ? Number(e4MaxCostMicrousd) / 1e6 : undefined,
-        tierFloor: profileContract?.tier_floor,
-        requiredCapabilities: profileContract?.require_capabilities,
-        effort: gatedEffort.effort,
-        nowMs: Date.now(),
-      };
-      const profileCandidates = buildSelectableTargets({
-        principalModel: resolveUpstreamModel("rora-auto", plan.path),
-        localModel: gpuModel,
-        principalProvider: (plan.target?.provider ?? "ollama").toLowerCase(),
-        gpuState: gpuStale ? "UNKNOWN" : gpuGuardState,
-      }).filter(target => !(vramBlocked && target.billing === "local" && target.id === gpuModel)).map(target => {
-        const remaining = rateCooldown.remainingMs(targetEngineName(target));
-        return { ...target, ...(remaining > 0 ? { cooldown429UntilMs: profileQuery.nowMs + remaining } : {}) };
-      });
+      const selection = profileSelection(profileId,
+        localOnlyRequest || vaultRequest || gpuOnlyProfile ? "local_only" : plan.privacy === "redact" ? "redact" : "none",
+        excludeFamily, effortResolution.effort, name => c.req.header(name));
+      profileContract = selection.contract;
+      gatedEffort = selection.gated;
+      const profileQuery = selection.query;
+      dispatchProfileQuery = profileQuery;
+      const profileCandidates = profileSnapshot(plan, gpuModel, gpuStale ? "UNKNOWN" : gpuGuardState, vramBlocked, privateRequest, profileQuery.nowMs);
       const profileOutcome = selectTarget(profileQuery, profileCandidates);
       if (profileOutcome.kind === "cooldown_429") {
         c.header("Retry-After", String(profileOutcome.retryAfterSec));
@@ -975,20 +1081,8 @@ export function createApp(deps: AppDeps = {}) {
         return c.json({ error: { message: noRouteMessage, type: "upstream_error", code: noRouteCode } }, 503);
       }
       profileAlternatives = profileOutcome.available;
-      const base = profileOutcome.target;
-      const usable = profileAlternatives.filter(target => target.billing === base.billing && breakers.get(targetEngineName(target))?.peek() !== false);
-      const score = (target: DispatchTarget) => ewmaScorer.score(targetProvider(target), target.id);
-      const remembered = affinity && usable.find(target =>
-        affinity.targetId === physicalKey(`T${target.tier}`, targetProvider(target), target.id)
-        && (!optimizations.ewma_scorer || !score(target).degraded)
-        && stickyRouter.admissible(affinity, { ...target, capabilities: [...target.capabilities] }, profileQuery));
-      const ranked = optimizations.ewma_scorer ? usable.filter(target => target.tier === base.tier).sort((a, b) => {
-        const x = score(a), y = score(b);
-        return Number(x.degraded) - Number(y.degraded)
-          || (x.samples > 0 && y.samples > 0 ? y.successRate - x.successRate || (x.ttftMs && y.ttftMs ? x.ttftMs - y.ttftMs : 0) : 0);
-      }) : [];
-      const winner = remembered || ranked[0] || base;
-      profileAffinity = Boolean(remembered);
+      const { winner, remembered } = rankProfile(profileOutcome.target, profileAlternatives, profileQuery, privateRequest, affinity);
+      profileAffinity = remembered;
       selectedProfile = { id: profileId, target: winner };
       activeCloudTarget = winner.cloud;
       resolvedModel = winner.id;
@@ -1194,6 +1288,23 @@ export function createApp(deps: AppDeps = {}) {
       billing: selectedProfile?.target.billing ?? (isCloudRequest ? null : useSemantic ? null : "local" as const),
       capabilities: capList(selectedProfile?.target.capabilities),
       cascadeOnly: false,
+    };
+    const revalidateDispatch = (target: typeof first) => {
+      if (!unifiedResolver) return;
+      c.req.raw.signal.throwIfAborted();
+      if (rateCooldown.remainingMs(target.engine.name) > 0) throw new Error("dispatch_revalidation:cooldown_429");
+      if (privateRequest && target.engine !== (deps.ollama ?? ollamaEngine)) throw new Error("dispatch_revalidation:privacy");
+      if (!dispatchProfileQuery) return;
+      const snap = gpuGuard.getSnapshot();
+      const state = snap.isStale ? "UNKNOWN" : snap.effectiveState ?? snap.state;
+      const bytes = estimateFor(gpuModel);
+      const blocked = state === "IDLE" && bytes !== "unknown" && !gpuGuard.checkCapacity(bytes).ok;
+      const query = { ...dispatchProfileQuery, nowMs: Date.now() };
+      // Capacity was already reserved for this attempt; don't count it twice.
+      const candidates = profileSnapshot(plan, gpuModel, state, blocked && vramReservationId === null, privateRequest, query.nowMs);
+      const outcome = selectTarget(query, candidates);
+      if (outcome.kind !== "selected" || !outcome.available.some(candidate => candidate.id === target.model && `T${candidate.tier}` === target.tier
+        && physicalProfileProvider(candidate, privateRequest) === target.provider)) throw new Error("dispatch_revalidation:target_unavailable");
     };
     const attempts = [first];
     if (cascadeRequested && !receipts.tracked && first.billing === "local") {
@@ -1403,6 +1514,7 @@ export function createApp(deps: AppDeps = {}) {
           const signal = AbortSignal.any([abort.signal, upstream.signal]);
           legStates.set(leg, { upstream });
           const sentAt = performance.now();
+          revalidateDispatch(target);
           const up = await engine.chatStream(upstreamReq, signal);
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           const transport = reader;
@@ -1614,6 +1726,7 @@ export function createApp(deps: AppDeps = {}) {
         }
       const meteredChat = async (target: ChatEngine) => {
         let metered = false;
+        revalidateDispatch(target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name });
         const result = await target.chat(upstreamReq, abort.signal, n => { metered = true; chargeBytes(n); });
         abort.signal.throwIfAborted();
         // In-process engines may return objects without a transport reader.
@@ -1732,6 +1845,17 @@ export function createApp(deps: AppDeps = {}) {
         const msg = String(e);
         const status = Number(msg.match(/upstream (\d{3})/)?.[1]);
         const clientAbort = c.req.raw.signal.aborted;
+        if (!clientAbort && msg.startsWith("Error: dispatch_revalidation:")) {
+          breaker.cancelProbe();
+          receipts.finish?.("retry");
+          const code = msg.slice("Error: dispatch_revalidation:".length);
+          if (code === "cooldown_429") {
+            c.header("Retry-After", String(Math.max(1, Math.ceil(rateCooldown.remainingMs(engine.name) / 1000))));
+            return c.json({ error: { code, message: "Target entered cooldown before dispatch" } }, 429);
+          }
+          if (hasTransportFallback) continue;
+          return c.json({ error: { code, message: "Target no longer satisfies admission policy" } }, 503);
+        }
         if (!clientAbort && exhausted.signal.aborted) {
           breaker.cancelProbe();
           receipts.finish?.("ambiguous");

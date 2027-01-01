@@ -26,6 +26,7 @@ test("plan peek exposes routing details and explain uses the read-only plan", as
       for (const field of ["profile", "predictedTarget", "stickyHit", "ewmaState", "vramEstimate", "effectiveEffort"]) {
         expect(plan).toHaveProperty(field);
       }
+      expect(plan).not.toHaveProperty("resolvedProvider"); // kill-switch OFF
       const explained = await runExplain("hello", { gatewayUrl: server.url.origin });
       expect(explained.source).toBe("gateway");
       expect(explained.plan).toHaveProperty("stickyHit", plan.stickyHit);

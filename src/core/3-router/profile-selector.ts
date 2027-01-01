@@ -207,6 +207,26 @@ function passesProfileContract(query: SelectionQuery, target: SelectableTarget, 
   }
 }
 
+export type ResolutionTarget = {
+  provider: string;
+  model: string;
+  tier: "T0" | "T1" | "T2";
+  billingClass: "local" | "free" | "paid" | "unknown";
+};
+
+/** Public projection of a resolved snapshot; no credentials, I/O or clock reads. */
+export function describeResolution(target: ResolutionTarget | null, reason: string, fallbacks: readonly ResolutionTarget[] = [], degraded = false, retryAfterSec?: number) {
+  return {
+    resolvedProvider: target?.provider ?? null,
+    resolvedModel: target?.model ?? null,
+    tier: target?.tier ?? null,
+    billingClass: target?.billingClass ?? "unknown",
+    reason, fallbacks, available: target !== null, degraded,
+    fallback_reason: degraded ? reason : null,
+    quota: retryAfterSec === undefined ? { status: "unknown" } : { status: "blocked", retry_after_sec: retryAfterSec },
+  };
+}
+
 const BILLING_ORDER: Record<Billing, number> = { local: 0, free: 1, included: 2, payg: 3 };
 
 /**

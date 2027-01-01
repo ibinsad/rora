@@ -67,6 +67,42 @@ describe("GET /v1/models — backward-compatible publication", () => {
   });
 });
 
+test("unified peek resolves the same physical GPU target as dispatch without calling upstream", async () => {
+  const previous = process.env.RORA_UNIFIED_RESOLVER;
+  process.env.RORA_UNIFIED_RESOLVER = "true";
+  try {
+    const gateway = app();
+    const model = "rora:autofrontiergpu";
+    const before = received.length;
+    const post = (path: string, json: object) => gateway.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(json),
+    });
+    const preview = await post("/v1/plan?peek=true", { model, prompt: "hello", local_only: true });
+    expect(await preview.json()).toMatchObject({ resolvedProvider: "ollama", resolvedModel: "qwen2.5-coder-3b",
+      tier: "T1", billingClass: "local", available: true, reason: expect.any(String),
+      degraded: false, fallback_reason: null, fallbacks: [], quota: expect.any(Object) });
+    expect(received.length).toBe(before);
+    const chat = await post(CHAT, { model, local_only: true, messages: [{ role: "user", content: "hello" }] });
+    expect(chat.status).toBe(200);
+    expect(received.at(-1)).toMatchObject({ model: "qwen2.5-coder-3b" });
+    const after = received.length;
+    let reads = 0;
+    const changing = createApp({ ollama: ollamaEngine, gpuGuard: {
+      getSnapshot: () => gpu(++reads === 1 ? "IDLE" : "BUSY").getSnapshot(),
+    } });
+    const denied = await changing.request(CHAT, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, local_only: true, messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(denied.status).toBe(503);
+    expect(await denied.json()).toMatchObject({ error: { code: "target_unavailable" } });
+    expect(received.length).toBe(after);
+  } finally {
+    if (previous === undefined) delete process.env.RORA_UNIFIED_RESOLVER;
+    else process.env.RORA_UNIFIED_RESOLVER = previous;
+  }
+});
+
 describe("POST /v1/chat/completions — profile dispatch", () => {
   test("rora:autofrontiergpu dispatches locally with diagnostic headers, no fake cost", async () => {
     const res = await app("IDLE").request(CHAT, {
