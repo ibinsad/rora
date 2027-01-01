@@ -32,11 +32,14 @@ export interface T1GuardSnapshot {
   saturated: boolean;
 }
 
+export type T1Admission = T1Lease | "aborted" | "full" | "timeout";
+
 export class T1ConcurrencyGuard {
   private readonly maxConcurrent: number;
   private readonly leaseTtlMs: number;
   private readonly onLeaseExpired?: () => void;
   private active = 0;
+  private readonly queue: Array<() => void> = [];
 
   constructor(opts: T1ConcurrencyGuardOptions = {}) {
     this.maxConcurrent = Math.max(0, Math.floor(opts.maxConcurrentT1 ?? 1));
@@ -57,11 +60,36 @@ export class T1ConcurrencyGuard {
   }
 
   tryAcquire(): T1Lease | null {
-    if (this.isSaturated()) return null;
+    return this.isSaturated() || this.queue.length > 0 ? null : this.take(true);
+  }
+
+  acquireQueued(signal?: AbortSignal, queueTimeoutMs = 30_000): Promise<T1Admission> {
+    if (signal?.aborted) return Promise.resolve("aborted");
+    if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take(false));
+    if (this.maxConcurrent === 0 || this.queue.length >= 3) return Promise.resolve("full");
+    return new Promise<T1Admission>(resolve => {
+      const remove = () => {
+        const index = this.queue.indexOf(admit);
+        if (index < 0) return false;
+        this.queue.splice(index, 1);
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        return true;
+      };
+      const abort = () => { if (remove()) resolve("aborted"); };
+      const admit = () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take(false)); };
+      const timer = setTimeout(() => { if (remove()) resolve("timeout"); }, queueTimeoutMs);
+      timer.unref?.();
+      this.queue.push(admit);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  private take(watchdog: boolean): T1Lease {
     this.active += 1;
     let released = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const finalize = (expired: boolean): void => {
+    const releaseOnce = (expired: boolean): void => {
       if (released) return;
       released = true;
       if (timer) {
@@ -69,18 +97,17 @@ export class T1ConcurrencyGuard {
         timer = null;
       }
       this.active = Math.max(0, this.active - 1);
-      if (expired) {
-        this.onLeaseExpired?.();
-      }
+      while (!this.isSaturated() && this.queue.length) this.queue[0]!();
+      if (expired) this.onLeaseExpired?.();
     };
-    if (this.leaseTtlMs > 0) {
-      timer = setTimeout(() => finalize(true), this.leaseTtlMs);
+    if (watchdog && this.leaseTtlMs > 0) {
+      timer = setTimeout(() => releaseOnce(true), this.leaseTtlMs);
       timer.unref?.();
     }
     const lease: T1Lease = {
       get released() { return released; },
-      release(): void { finalize(false); },
-      finalize,
+      release(): void { releaseOnce(false); },
+      finalize: releaseOnce,
     };
     return lease;
   }

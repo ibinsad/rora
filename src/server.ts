@@ -389,6 +389,7 @@ export function createApp(deps: AppDeps = {}) {
   const paramTuner = deps.paramTuner ?? ParamAutoTuner.loadState(process.env.RORA_TUNER_STATE_FILE ?? join(process.cwd(), "config", "param-tuner.json"), envFallback);
   const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
   const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
+  const t1QueueEnabled = process.env.RORA_T1_QUEUE_ENABLED === "true";
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
   const liveCounters = new LiveCounters();
@@ -816,6 +817,7 @@ export function createApp(deps: AppDeps = {}) {
       {
         explicitEffort: requestedEffort as "low" | "medium" | "high" | "none" | "xhigh" | "max" | undefined,
         forceTier: undefined,
+        t1QueueEnabled,
         allowDowngrade: c.req.header("X-Rora-Allow-Downgrade") === "true",
         privacy: (plan.privacy === "passthrough" ? "open" : plan.privacy),
       },
@@ -1303,7 +1305,25 @@ export function createApp(deps: AppDeps = {}) {
       // per request) must keep observing the real upstream status.
       const cooldownRemainingMs = rateCooldown.remainingMs(engine.name);
       if (cooldownRemainingMs > 0 && (cascadeFromIndex >= 0 || hasTransportFallback)) continue;
-      if (tier === "T1") {
+      if (tier === "T1" && t1QueueEnabled) {
+        const admission = await t1Guard.acquireQueued(c.req.raw.signal);
+        if (typeof admission !== "string") t1Lease = admission;
+        if (admission === "aborted" || c.req.raw.signal.aborted) {
+          receipts.finish?.("retry");
+          return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+        }
+        if (typeof admission === "string") {
+          if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+          receipts.finish?.("retry");
+          c.header("Retry-After", "2");
+          const code = `t1_queue_${admission}`;
+          return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
+        }
+        if (e4ExpectedGeneration !== undefined && e4ExpectedGeneration !== activeContract().generation) {
+          receipts.finish?.("retry");
+          return c.json({error:{code:"generation_conflict"}},409);
+        }
+      } else if (tier === "T1") {
         t1Lease = t1Guard.tryAcquire();
         if (!t1Lease) {
           if (cascadeFromIndex >= 0 || hasTransportFallback) continue;

@@ -59,6 +59,7 @@ export interface TierResolveOpts {
   explicitEffort?: "low" | "medium" | "high" | "none" | "xhigh" | "max" | undefined;
   forceTier?: TierName | undefined;
   allowDowngrade?: boolean;
+  t1QueueEnabled?: boolean;
   privacy: "open" | "redact" | "local_only";
 }
 
@@ -72,7 +73,7 @@ export type GpuState = "IDLE" | "BUSY" | "UNKNOWN";
  * @param gpuState stato GPU EFFETTIVO da GpuGuard.getSnapshot().effectiveState
  * @param opts opzioni aggiuntive
  * @param gpuStale true se lo snapshot GPU è stale (GpuGuard.isStale)
- * @param t1Saturated true se il T1ConcurrencyGuard è saturo
+ * @param t1LeaseSaturated true se il T1ConcurrencyGuard è saturo
  */
 export function resolveTierSynchronous(
   requestedModel: string | undefined,
@@ -84,9 +85,11 @@ export function resolveTierSynchronous(
   gpuState: GpuState,
   opts: TierResolveOpts,
   gpuStale?: boolean,
-  t1Saturated?: boolean,
+  t1LeaseSaturated?: boolean,
   vramInsufficient = false,
 ): TierRouteResult {
+  // Queue mode handles saturation during admission, after resolving the target.
+  const t1Saturated = t1LeaseSaturated && !opts.t1QueueEnabled;
   let tier: TierName;
   let modelId: string | null = null;
   let effectiveEffort: string | null = null;
