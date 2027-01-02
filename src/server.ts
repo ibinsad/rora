@@ -50,6 +50,7 @@ import { redactSensitiveData, unmaskCompletion } from "./core/1-ingress/privacy"
 import { CircuitBreaker, createRequestAbortSignal } from "./core/0-gateway/resilience";
 import { RateLimitCooldown } from "./core/0-gateway/rate-limit-cooldown";
 import { GatewayAuthBudget, loadApps, type AppGrant } from "./core/0-gateway/auth-budget";
+import { loadQuotaScopes, type QuotaScopePolicy } from "./core/0-gateway/quota-scopes";
 import { IdempotencyCache } from "./core/0-gateway/idempotency";
 import { SessionPinStore } from "./core/0-gateway/session-pin";
 import { SemanticCache } from "./core/1-ingress/semantic-cache";
@@ -324,6 +325,8 @@ export interface AppDeps {
   t1Guard?: T1ConcurrencyGuard;
   /** v0.9.3: app ids granted X-Rora-Priority: interactive (verified grant, no self-promotion). */
   interactiveGrantApps?: readonly string[];
+  /** v0.9.3: finite server-side project/job scope mapping keyed by verified identity. */
+  quotaScopes?: QuotaScopePolicy;
   /** v0.6.1: per-app 429 cooldown. Fresh instance per createApp call — never global. */
   rateLimitCooldown?: RateLimitCooldown;
   /** v0.6.2: planner override for tests — defaults to the real classifyL0.
@@ -381,6 +384,7 @@ export function createApp(deps: AppDeps = {}) {
   if (!deps.director) director.loadLessons(process.env.DIRECTOR_LESSONS_PATH ?? join(process.cwd(), "config", "director-lessons.yaml"));
   const store = deps.hitlStore ?? new FileHitlStore();
   const apps = deps.apps ?? loadApps();
+  const quotaScopes = deps.quotaScopes ?? loadQuotaScopes();
   const authBudget = new GatewayAuthBudget(apps, process.env.RORA_AUTH_REQUIRED === "true");
   const registry = deps.toolRegistry ?? new ToolRegistry();
   const idem = new IdempotencyCache();
@@ -1005,10 +1009,11 @@ export function createApp(deps: AppDeps = {}) {
       decision.terminal_reason = code;
       return code;
     };
+    const scopedWindows: { window: string; dailyCap: number; weeklyCap: number }[] = [];
     const beforeDispatch = (target: { tier: TierName; provider: string; model: string }, provider: string, profile: string | null) => {
       if (quota && !reservation) {
         const id = crypto.randomUUID();
-        if (!quota.reserve(id, "global", unit, limits).allowed) throw new Error("dispatch_revalidation:quota_guard_blocked");
+        if (!quota.reserve(id, "global", unit, limits, scopedWindows).allowed) throw new Error("dispatch_revalidation:quota_guard_blocked");
         reservation = id;
         pendingReservations++;
       }
@@ -1075,6 +1080,22 @@ export function createApp(deps: AppDeps = {}) {
 
     const auth = authBudget.validate(body.app_id, c.req.header("authorization"), c.req.header("x-rora-key"));
     const priority: T1Priority = prioRaw === "interactive" && !(deps.interactiveGrantApps ?? []).includes(auth.authenticatedAppId ?? "") ? "normal" : (prioRaw ?? "normal") as T1Priority;
+    const projectSel = c.req.header("X-Rora-Project");
+    const jobSel = c.req.header("X-Rora-Job");
+    if (projectSel !== undefined || jobSel !== undefined) {
+      const scopesActive = Object.keys(quotaScopes.projects).length > 0 || Object.keys(quotaScopes.jobs).length > 0;
+      if (scopesActive) {
+        if (!auth.authenticatedAppId) return c.json({ error: { message: "scope_unverified", type: "invalid_request_error", code: "scope_unverified" } }, 403);
+        const appId = auth.authenticatedAppId;
+        if (projectSel !== undefined && !(quotaScopes.projects[appId] ?? []).includes(projectSel)) return c.json({ error: { message: "invalid_project", type: "invalid_request_error", code: "invalid_project" } }, 400);
+        if (jobSel !== undefined && !(quotaScopes.jobs[appId] ?? []).includes(jobSel)) return c.json({ error: { message: "invalid_job", type: "invalid_request_error", code: "invalid_job" } }, 400);
+        for (const [kind, sel] of [["project", projectSel], ["job", jobSel]] as const) {
+          if (sel === undefined) continue;
+          const cap = quotaScopes.caps[`${kind}:${sel}`];
+          if (cap) scopedWindows.push({ window: `${kind}:${sel}`, dailyCap: cap.daily, weeklyCap: cap.weekly });
+        }
+      }
+    }
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
     const budget = authBudget.budgetCheck(body.app_id);
     if (!budget.ok) return c.json({ error: budget.error }, budget.status);
@@ -2179,7 +2200,7 @@ export function createApp(deps: AppDeps = {}) {
     const apiKey = c.req.header("x-api-key");
     if (auth) headers.authorization = auth;
     else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
+    for (const h of ["x-rora-key", "x-rora-session-id", "x-rora-project", "x-rora-job", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
       const v = c.req.header(h);
       if (v !== undefined) headers[h] = v;
     }
@@ -2235,7 +2256,7 @@ export function createApp(deps: AppDeps = {}) {
     const apiKey = c.req.header("x-api-key");
     if (auth) headers.authorization = auth;
     else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    for (const h of ["x-rora-key", "x-rora-session-id", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
+    for (const h of ["x-rora-key", "x-rora-session-id", "x-rora-project", "x-rora-job", "x-controlplane-explain", "idempotency-key", ...e4Headers]) {
       const v = c.req.header(h);
       if (v !== undefined) headers[h] = v;
     }

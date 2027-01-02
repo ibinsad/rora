@@ -144,16 +144,16 @@ export class QuotaGuard {
     return isQuotaEnabled();
   }
 
-  private ensureWindow(win: "daily" | "weekly", day: string, cap: number): void {
-    const row = this.db.query("SELECT 1 FROM quota_windows WHERE window=? AND day=?").get(win, day);
+  private ensureWindow(window: string, day: string, cap: number): void {
+    const row = this.db.query("SELECT 1 FROM quota_windows WHERE window=? AND day=?").get(window, day);
     if (!row) {
-      this.db.query("INSERT INTO quota_windows (window, day, spent_microusd, reserved_microusd, cap_microusd) VALUES (?,?,0,0,?)").run(win, day, cap);
+      this.db.query("INSERT INTO quota_windows (window, day, spent_microusd, reserved_microusd, cap_microusd) VALUES (?,?,0,0,?)").run(window, day, cap);
     } else {
-      this.db.query("UPDATE quota_windows SET cap_microusd=? WHERE window=? AND day=?").run(cap, win, day);
+      this.db.query("UPDATE quota_windows SET cap_microusd=? WHERE window=? AND day=?").run(cap, window, day);
     }
   }
 
-  reserve(opId: string, _profile: string, microusd: number, limits: QuotaLimits): QuotaDecision {
+  reserve(opId: string, _profile: string, microusd: number, limits: QuotaLimits, scoped: readonly { window: string; dailyCap: number; weeklyCap: number }[] = []): QuotaDecision {
     if (!isQuotaEnabled()) {
       return { allowed: true, status: "ok", reason: "quota_guard_disabled" };
     }
@@ -179,6 +179,10 @@ export class QuotaGuard {
       }
       this.ensureWindow("daily", dailyKey, dc);
       this.ensureWindow("weekly", weeklyKey, wc);
+      for (const s of scoped) {
+        this.ensureWindow(`${s.window}:daily`, dailyKey, s.dailyCap);
+        this.ensureWindow(`${s.window}:weekly`, weeklyKey, s.weeklyCap);
+      }
       const dr = db.query("SELECT spent_microusd AS s, reserved_microusd AS r FROM quota_windows WHERE window='daily' AND day=?").get(dailyKey) as {
         s: number;
         r: number;
@@ -192,6 +196,15 @@ export class QuotaGuard {
         db.exec("ROLLBACK");
         return { allowed: false, status: "blocked", reason: "quota_guard_blocked" };
       }
+      for (const s of scoped) {
+        for (const [win, day, cap] of [[`${s.window}:daily`, dailyKey, s.dailyCap], [`${s.window}:weekly`, weeklyKey, s.weeklyCap]] as const) {
+          const row = db.query("SELECT spent_microusd AS s, reserved_microusd AS r FROM quota_windows WHERE window=? AND day=?").get(win, day) as { s: number; r: number };
+          if (cap <= 0 || row.s + row.r + microusd > cap) {
+            db.exec("ROLLBACK");
+            return { allowed: false, status: "blocked", reason: "quota_guard_blocked" };
+          }
+        }
+      }
 
       this.beginLease();
       db.query("INSERT INTO quota_operations VALUES (?,?,'reserved',?,?)").run(opId, this.owner, microusd, now);
@@ -199,6 +212,12 @@ export class QuotaGuard {
       db.query("UPDATE quota_windows SET reserved_microusd = reserved_microusd + ? WHERE window='weekly' AND day=?").run(microusd, weeklyKey);
       db.query("INSERT INTO quota_reservations (op_id, window, day, microusd, created_at) VALUES (?,?,?,?,?)").run(opId, "daily", dailyKey, microusd, now);
       db.query("INSERT INTO quota_reservations (op_id, window, day, microusd, created_at) VALUES (?,?,?,?,?)").run(opId, "weekly", weeklyKey, microusd, now);
+      for (const s of scoped) {
+        db.query("UPDATE quota_windows SET reserved_microusd = reserved_microusd + ? WHERE window=? AND day=?").run(microusd, `${s.window}:daily`, dailyKey);
+        db.query("UPDATE quota_windows SET reserved_microusd = reserved_microusd + ? WHERE window=? AND day=?").run(microusd, `${s.window}:weekly`, weeklyKey);
+        db.query("INSERT INTO quota_reservations (op_id, window, day, microusd, created_at) VALUES (?,?,?,?,?)").run(opId, `${s.window}:daily`, dailyKey, microusd, now);
+        db.query("INSERT INTO quota_reservations (op_id, window, day, microusd, created_at) VALUES (?,?,?,?,?)").run(opId, `${s.window}:weekly`, weeklyKey, microusd, now);
+      }
       db.exec("COMMIT");
 
       const util = Math.max(
@@ -236,7 +255,9 @@ export class QuotaGuard {
   private settle(opId: string, actualMicrousd: number | null): void {
     this.db.transaction(() => {
       const op = this.operation(opId);
-      if (op?.owner !== this.owner || !["reserved", "dispatch_possible"].includes(op.state)) return;
+      if (!op) return;
+      if (op.owner !== this.owner && op.state !== "dispatch_possible") return;
+      if (!["reserved", "dispatch_possible"].includes(op.state)) return;
       this.settleRows(opId, actualMicrousd);
       this.db.query("UPDATE quota_operations SET state=? WHERE op_id=?").run(actualMicrousd === null ? "released" : "consumed", opId);
     }).immediate();
