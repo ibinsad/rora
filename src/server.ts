@@ -15,6 +15,7 @@ import { sseLimit, TRANSLATED_DONE } from "./adapters/sse-frames";
 import { QuotaGuard } from "./core/quota/quota-guard";
 import { LiveCounters } from "./core/4-telemetry/live-counters";
 import { runEvals } from "./core/4-telemetry/evals";
+import { renderPrometheus } from "./core/4-telemetry/prometheus";
 import { listModels, suggestSwitch, selectExecutionModels } from "./core/3-router/lmstudio";
 import { ModelInventory } from "./core/3-router/model-inventory";
 import { resolveTierSynchronous, type TierName, type TierRouteResult, type TierResolveOpts, type GpuState } from "./core/3-router/tier-router";
@@ -2342,6 +2343,25 @@ export function createApp(deps: AppDeps = {}) {
     const agg = pushSnapshot();
     return c.json({ aggregate: agg, snapshots: getSnapshots() });
   });
+
+  // #40 (v0.9.3): Prometheus text surface, local opt-in read-only over existing counters.
+  if (process.env.RORA_PROMETHEUS === "1" || process.env.RORA_PROMETHEUS === "true") {
+    app.get("/metrics", (c) => {
+      const guard = localOnlyGuard(c);
+      if (guard !== undefined) return guard;
+      const body = renderPrometheus({
+        plans: liveCounters.plans,
+        tiers: liveCounters.tiers,
+        sticky: liveCounters.sticky,
+        inferences: liveCounters.inferences,
+        t1: { inFlight: t1Guard.inFlight(), waiting: t1Guard.waiting(), expirations: t1Guard.expirations() },
+        breakers: [...breakers.entries()].map(([name, b]) => ({ name, state: b.state })),
+        backgroundPaused,
+        spentUsd: liveCounters.costs().spentUsd,
+      });
+      return c.text(body, 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
+    });
+  }
 
   app.get("/api/evals", (c) => {
     return c.json(runEvals());
