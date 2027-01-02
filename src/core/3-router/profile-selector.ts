@@ -23,18 +23,7 @@
  * - Required metadata unknown on a candidate → candidate is excluded.
  */
 
-export type ProfileId =
-  | "rora:auto"
-  | "rora:autofrontier"
-  | "rora:autofrontiergpu"
-  | "rora:autofrontierfree"
-  | "rora:code"
-  | "rora:local"
-  | "rora:fast"
-  | "rora:verify"
-  | "rora:verifyhq";
-
-export const PROFILE_IDS: readonly ProfileId[] = [
+export const PROFILE_IDS = [
   "rora:auto",
   "rora:autofrontier",
   "rora:autofrontiergpu",
@@ -44,7 +33,9 @@ export const PROFILE_IDS: readonly ProfileId[] = [
   "rora:fast",
   "rora:verify",
   "rora:verifyhq",
-];
+] as const;
+
+export type ProfileId = (typeof PROFILE_IDS)[number];
 
 /**
  * Legacy v0.6 aliases stay first-class published ids on /v1/models:
@@ -226,7 +217,7 @@ function passesProfileContract(query: SelectionQuery, target: SelectableTarget, 
 export type ResolutionTarget = {
   provider: string;
   model: string;
-  tier: "T0" | "T1" | "T2";
+  tier: "T0" | "T1" | "T2" | "T3";
   billingClass: "local" | "free" | "paid" | "unknown";
 };
 

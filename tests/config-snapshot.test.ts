@@ -54,6 +54,9 @@ describe("ConfigSnapshotStore — clean checkout", () => {
       "rora:autofrontierfree",
       "rora:code",
       "rora:verify",
+      "rora:local",
+      "rora:fast",
+      "rora:verifyhq",
     ]);
     // Generation is deterministic for identical content.
     const again = store.reload();

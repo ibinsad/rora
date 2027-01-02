@@ -1,4 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigSnapshotStore } from "../src/core/3-router/config-snapshot";
 import { createApp } from "../src/server";
 import { ollamaEngine } from "../src/adapters/routers/ollama";
 
@@ -100,6 +104,79 @@ test("unified peek resolves the same physical GPU target as dispatch without cal
   } finally {
     if (previous === undefined) delete process.env.RORA_UNIFIED_RESOLVER;
     else process.env.RORA_UNIFIED_RESOLVER = previous;
+  }
+});
+
+test.each(["qwen2.5-coder-3b", "rora-fast"])("unified peek and dispatch agree for %s before upstream", async (model) => {
+  const previous = process.env.RORA_UNIFIED_RESOLVER;
+  process.env.RORA_UNIFIED_RESOLVER = "true";
+  try {
+    const gateway = app();
+    const prompt = "hello";
+    const post = (path: string, json: object, exclude?: string) => gateway.request(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(exclude ? { "X-Rora-Exclude-Family": exclude } : {}) },
+      body: JSON.stringify({ model, local_only: true, ...json }),
+    });
+    const preview = (exclude?: string) => post("/v1/plan?peek=true", { prompt }, exclude);
+    const chat = (exclude?: string) => post(CHAT, { messages: [{ role: "user", content: prompt }] }, exclude);
+    const before = received.length;
+    const planned = await preview();
+    expect(planned.status).toBe(200);
+    expect(await planned.json()).toMatchObject({ available: true, resolvedProvider: "ollama", resolvedModel: "qwen2.5-coder-3b", tier: "T1" });
+    expect(received).toHaveLength(before);
+    const blocked = await preview("qwen");
+    expect(await blocked.json()).toMatchObject({ available: false, reason: "no_compatible_target" });
+    const rejected = await chat("qwen");
+    expect(rejected.status).toBe(503);
+    expect(await rejected.json()).toMatchObject({ error: { code: "no_compatible_target" } });
+    expect(received).toHaveLength(before);
+    expect((await chat()).status).toBe(200);
+    expect(received.slice(before)).toEqual([expect.objectContaining({ model: "qwen2.5-coder-3b" })]);
+  } finally {
+    if (previous === undefined) delete process.env.RORA_UNIFIED_RESOLVER;
+    else process.env.RORA_UNIFIED_RESOLVER = previous;
+  }
+});
+
+test("peek and dispatch share only the last published valid configuration", async () => {
+  const previous = process.env.RORA_UNIFIED_RESOLVER;
+  const previousOllama = process.env.OLLAMA_URL;
+  const dir = await mkdtemp(join(tmpdir(), "rora-profile-publish-"));
+  process.env.RORA_UNIFIED_RESOLVER = "true";
+  process.env.OLLAMA_URL = `http://127.0.0.1:${upstream.port}`;
+  try {
+    const routingPath = join(dir, "routing.yaml");
+    const profilesPath = join(dir, "model-profiles.yaml");
+    await writeFile(routingPath, await Bun.file("config/routing.yaml").text());
+    const configSnapshotStore = new ConfigSnapshotStore({ routingPath, profilesPath });
+    const gateway = createApp({ ollama: ollamaEngine, gpuGuard: gpu("IDLE"), configSnapshotStore });
+    const model = "rora:autofrontiergpu";
+    const post = (path: string, json: object) => gateway.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(json),
+    });
+    const preview = async () => (await post("/v1/plan?peek=true", { model, prompt: "hello", local_only: true })).json();
+    const before = received.length;
+    const first = await (await gateway.request("/v1/contract")).json();
+    expect(await preview()).toMatchObject({ available: true, resolvedModel: "qwen2.5-coder-3b" });
+    await writeFile(profilesPath, "version: 1\nprofiles:\n  - id: rora:autofrontiergpu\n    require_capabilities: [unavailable_capability]\n");
+    expect(await preview()).toMatchObject({ available: true, resolvedModel: "qwen2.5-coder-3b" });
+    const second = await (await gateway.request("/v1/contract")).json();
+    expect(second.generation).not.toBe(first.generation);
+    expect(await preview()).toMatchObject({ available: false, reason: "no_compatible_target" });
+    await writeFile(profilesPath, "version: [invalid");
+    expect(await (await gateway.request("/v1/contract")).json()).toEqual(second);
+    expect(await preview()).toMatchObject({ available: false, reason: "no_compatible_target" });
+    const chat = await post(CHAT, { model, local_only: true, messages: [{ role: "user", content: "hello" }] });
+    expect(chat.status).toBe(503);
+    expect(await chat.json()).toMatchObject({ error: { code: "no_compatible_target" } });
+    expect(received.length).toBe(before);
+  } finally {
+    if (previous === undefined) delete process.env.RORA_UNIFIED_RESOLVER;
+    else process.env.RORA_UNIFIED_RESOLVER = previous;
+    if (previousOllama === undefined) delete process.env.OLLAMA_URL;
+    else process.env.OLLAMA_URL = previousOllama;
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

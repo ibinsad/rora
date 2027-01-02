@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PROFILE_IDS } from "./profile-selector";
 
 /**
  * Model profile contract (Commit 4, Milestone B).
@@ -9,17 +10,7 @@ import { z } from "zod";
  * writes profile data.
  */
 export const profileContractSchema = z.object({
-  id: z.enum([
-    "rora:auto",
-    "rora:autofrontier",
-    "rora:autofrontiergpu",
-    "rora:autofrontierfree",
-    "rora:code",
-    "rora:local",
-    "rora:fast",
-    "rora:verify",
-    "rora:verifyhq",
-  ]),
+  id: z.enum(PROFILE_IDS),
   tier_floor: z.number().int().min(0).max(3).optional(),
   billing: z.enum(["local", "free", "included", "payg"]).optional(),
   max_cost_usd: z.number().nonnegative().optional(),

@@ -182,3 +182,9 @@ describe("Ordering", () => {
     expect(out).toEqual(["m-local", "z-local", "a-free"]);
   });
 });
+
+test("snapshot and dispatch share profile contracts", async () => {
+  const snapshot = await import("../src/core/3-router/config-snapshot");
+  const models = await import("../src/core/3-router/models");
+  expect(snapshot.modelProfilesConfigSchema).toBe(models.modelProfilesConfigSchema);
+});
