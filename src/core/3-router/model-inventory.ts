@@ -57,6 +57,12 @@ export const routingConfigSchema = z.object({
   }).optional(),
   // #18: context window per physical model id. Absent (default) disables the guard.
   context_limits: z.record(z.string(), z.number().int().positive()).optional(),
+  // #35: RPM/TPM pacing keyed by `provider` or `provider/model`. Absent (default) means unlimited.
+  pacing: z.object({
+    window_ms: z.number().int().positive().default(60_000),
+    max_wait_ms: z.number().int().nonnegative().default(30_000),
+    limits: z.record(z.string(), z.object({ rpm: z.number().int().positive().optional(), tpm: z.number().int().positive().optional() }).strict()),
+  }).strict().optional(),
   optimizations: z.object({
     sticky_router: z.boolean().default(false),
     ewma_scorer: z.boolean().default(false),

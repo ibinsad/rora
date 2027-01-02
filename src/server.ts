@@ -28,6 +28,7 @@ import { hedgeEligible, raceSseHedge, type HedgeLeg } from "./core/3-router/hedg
 import { cascadeSupported, decideCascade } from "./core/3-router/cascade";
 import { type ProfileContract } from "./core/3-router/models";
 import { estimateTokens } from "./core/3-router/context-guard";
+import { Pacer, paceRule, type PaceTicket } from "./core/3-router/pacer";
 import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
 import { GpuGuard, type GpuSnapshot, type VramEstimateInput } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
@@ -374,7 +375,7 @@ export function createApp(deps: AppDeps = {}) {
     let oldest = now;
     for (const start of activeRequests.values()) oldest = Math.min(oldest, start);
     return {
-      active_leases: t1Guard.inFlight(), waiting: t1Guard.waiting(), open_streams: openStreams,
+      active_leases: t1Guard.inFlight(), waiting: t1Guard.waiting() + pacer.waiting(), open_streams: openStreams,
       pending_reservations: pendingReservations,
       unreconciled_reservations: Math.max(0, (quota?.openReservations() ?? 0) - pendingReservations),
       oldest_request_ms: Math.floor(now - oldest), lease_expirations: t1Guard.expirations(), t1_closure: t1Guard.closureSnapshot(),
@@ -427,6 +428,7 @@ export function createApp(deps: AppDeps = {}) {
   const t1QueueEnabled = process.env.RORA_T1_QUEUE_ENABLED === "true";
   // v0.9.3 #21: background-class kill switch (in-memory, resets on restart).
   let backgroundPaused = false;
+  const pacer = new Pacer();
   const unifiedResolver = process.env.RORA_UNIFIED_RESOLVER === "true";
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
@@ -574,7 +576,7 @@ export function createApp(deps: AppDeps = {}) {
     let body: { class?: string; action?: string } = {};
     try { body = await c.req.json(); } catch { return c.json({ error: "invalid_body" }, 400); }
     if (body.class !== "background") return c.json({ error: "unsupported_class" }, 400);
-    if (body.action === "pause") { backgroundPaused = true; t1Guard.purge("background"); }
+    if (body.action === "pause") { backgroundPaused = true; t1Guard.purge("background"); pacer.purge("background"); }
     else if (body.action === "resume") backgroundPaused = false;
     else return c.json({ error: "invalid_action" }, 400);
     return c.json({ background_paused: backgroundPaused });
@@ -1568,6 +1570,14 @@ export function createApp(deps: AppDeps = {}) {
       }
       for (let i = attempts.length - 1; i > 0; i--) if (overflows(attempts[i]!.model)) attempts.splice(i, 1);
     }
+    // #35: pacing runs after the context guard and before T1, quota and transport,
+    // so a refused or cancelled wait leaves nothing to undo.
+    const pacing = (selectionConfig?.routing ?? routing).pacing;
+    if (!pacing) pacer.reset();
+    let paceEstimate: number | undefined;
+    const paceTokens = async () => paceEstimate ??= await estimateTokens(messages, body.tools)
+      + (body.max_completion_tokens ?? effectiveMaxTokens ?? 0);
+    const paceRuleFor = (target: { provider: string; model: string }) => pacing ? paceRule(pacing, target.provider, target.model) : null;
     const hedgeTarget = first.tier === "T2" && first.billing === "free" && selectedProfile && optimizations.allow_duplicate && optimizations.hedge_after_ms > 0
       ? profileAlternatives.find(target => target.tier === 2 && target.billing === "free" && target.cloud && !overflows(target.id) &&
         (target.id !== first.model || targetProvider(target) !== first.provider))
@@ -1669,6 +1679,8 @@ export function createApp(deps: AppDeps = {}) {
       const finishAttempt = () => {
         if (attemptFinished) { duplicateFinalizations++; return; }
         attemptFinished = true;
+        paceTicket?.release();
+        hedgeTicket?.release();
         const release = () => {
           try { if (vramReservationId !== null) gpuGuard.release(vramReservationId); }
           finally { t1Lease?.release(); }
@@ -1682,11 +1694,47 @@ export function createApp(deps: AppDeps = {}) {
         }
       };
       let queueMs = 0;
+      let paceTicket: PaceTicket | undefined, hedgeTicket: PaceTicket | undefined;
       try {
+        const rule = paceRuleFor(attempt);
+        if (pacing && rule) {
+          const tokens = await paceTokens();
+          const pacedAt = performance.now();
+          const admission = await pacer.acquire(rule.key, tokens, rule.limit, pacing.window_ms,
+            overflowPolicy === "reject" ? 0 : Math.min(pacing.max_wait_ms, Math.max(0, budget.remainingMs())),
+            AbortSignal.any([requestSignal, queueStop.signal]), priority);
+          if (typeof admission !== "string") paceTicket = admission;
+          if (queueStop.signal.aborted) {
+            receipts.finish?.("retry");
+            return unavailable();
+          }
+          if (admission === "aborted" || c.req.raw.signal.aborted) {
+            receipts.finish?.("retry");
+            return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+          }
+          if (admission === "purged") {
+            receipts.finish?.("retry");
+            rejectDecision("background_paused");
+            return c.json({ error: { message: "background class paused", type: "upstream_error", code: "background_paused" } }, 503);
+          }
+          if (typeof admission === "string") {
+            if (overflowPolicy !== "reject" && (cascadeFromIndex >= 0 || hasTransportFallback)) continue;
+            receipts.finish?.("retry");
+            const code = rejectDecision(admission === "too_large" ? "pacing_request_too_large" : `pacing_${admission}`);
+            if (admission === "too_large") return c.json({ error: { message: code, type: "invalid_request_error", code } }, 400);
+            c.header("Retry-After", String(Math.max(1, Math.ceil(pacer.retryAfterMs(rule.key, tokens) / 1000))));
+            return c.json({ error: { message: code, type: "upstream_error", code } }, 429);
+          }
+          queueMs = performance.now() - pacedAt;
+          if (e4ExpectedGeneration !== undefined && e4ExpectedGeneration !== activeContract().generation) {
+            receipts.finish?.("retry");
+            return c.json({error:{code:"generation_conflict"}},409);
+          }
+        }
         if (tier === "T1" && t1QueueEnabled && overflowPolicy !== "reject") {
           const queuedAt = performance.now();
           const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()), priority);
-          queueMs = performance.now() - queuedAt;
+          queueMs += performance.now() - queuedAt;
           if (typeof admission !== "string") t1Lease = admission;
           if (queueStop.signal.aborted) {
             receipts.finish?.("retry");
@@ -1807,6 +1855,8 @@ export function createApp(deps: AppDeps = {}) {
           if (quota && reservation !== undefined) {
             quota.markDispatchPossible(reservation);
           }
+          const ticket = leg === "hedge" ? hedgeTicket : paceTicket;
+          ticket?.dispatched();
           observation = upstreamStages.start(providerLabel, resolvedModel, true, promptTokens, leg === "primary" ? queueMs : 0, undefined, shadow);
           const up = await engine.chatStream(upstreamReq, signal, observation?.headers);
           observation?.headers();
@@ -1818,6 +1868,11 @@ export function createApp(deps: AppDeps = {}) {
               if (!result.done) {
                 chargeBytes(result.value.byteLength);
                 observation?.chunk(result.value);
+                // Usage arrives only when the client asked for it; quotes inside content are escaped.
+                if (ticket) {
+                  const usage = /"total_tokens"\s*:\s*(\d+)/.exec(Buffer.from(result.value).toString("utf8"));
+                  if (usage) ticket.reconcile(Number(usage[1]));
+                }
               }
               return result;
             },
@@ -1994,6 +2049,13 @@ export function createApp(deps: AppDeps = {}) {
               start: (leg) => {
                 if (leg === "hedge") {
                   if (inFlight >= maxInFlight || (e4ExpectedGeneration !== undefined && activeContract().generation !== e4ExpectedGeneration)) return null;
+                  // A hedge never waits: it is optional, so no capacity means no hedge.
+                  const hedgeRule = paceRuleFor(secondary);
+                  if (pacing && hedgeRule) {
+                    const admitted = pacer.tryAcquire(hedgeRule.key, paceEstimate ?? promptTokens, hedgeRule.limit, pacing.window_ms);
+                    if (!admitted) return null;
+                    hedgeTicket = admitted;
+                  }
                   extraSlot = true;
                   inFlight++;
                 }
@@ -2034,14 +2096,24 @@ export function createApp(deps: AppDeps = {}) {
         let metered = false;
         const physical = target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name };
         revalidateDispatch(physical, vramReservationId !== null && !attemptFinished);
+        let ticket = target === attempt.engine ? paceTicket : undefined;
+        const retryRule = target === attempt.engine ? null : paceRuleFor(physical);
+        if (pacing && retryRule) {
+          const admission = await pacer.acquire(retryRule.key, await paceTokens(), retryRule.limit, pacing.window_ms,
+            Math.min(pacing.max_wait_ms, Math.max(0, budget.remainingMs())), signal, priority);
+          if (typeof admission === "string") throw new Error(`pacing_${admission}`);
+          ticket = admission;
+        }
         beforeDispatch(physical, target.name, selectedProfile?.id ?? null);
         if (quota && reservation !== undefined) {
           quota.markDispatchPossible(reservation);
         }
+        ticket?.dispatched();
         const observation = upstreamStages.start(physical.provider, physical.model, false, promptTokens, target === attempt.engine ? queueMs : 0, undefined, shadow);
         try {
           const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); }, observation?.headers);
           signal.throwIfAborted();
+          ticket?.reconcile((result as { usage?: { total_tokens?: unknown } }).usage?.total_tokens);
           // In-process engines may return objects without a transport reader.
           if (!metered) chargeBytes(Buffer.byteLength(JSON.stringify(result)));
           decision.final_target = receiptTarget(physical.tier, physical.provider, physical.model);
