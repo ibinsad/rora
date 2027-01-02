@@ -24,14 +24,16 @@ export function promptBand(tokens: number) {
 }
 
 type Connection = "new" | "reused" | "unknown";
+type ShadowPolicy = NonNullable<import("../3-router/model-inventory").RoutingConfig["shadow_failover"]>;
 class Cell {
+  shadow = { evaluated: 0, connect: 0, ttfb: 0, pre_ttft: 0, falsePositives: 0 };
   queue = new Samples();
   connect = new Samples();
   ttfb = new Samples();
   pre_ttft = new Samples();
   constructor(readonly dimensions: { target: string; model: string; stream: boolean; band: string; connection: Connection }) {}
   snapshot() {
-    return { ...this.dimensions, queue: this.queue.snapshot(), connect: this.connect.snapshot(),
+    return { ...this.dimensions, shadow: { ...this.shadow }, queue: this.queue.snapshot(), connect: this.connect.snapshot(),
       ttfb: this.ttfb.snapshot(), pre_ttft: this.pre_ttft.snapshot() };
   }
 }
@@ -44,7 +46,7 @@ export class UpstreamStages {
   // Bun fetch exposes neither socket reuse nor a handshake timestamp. Never infer
   // either from elapsed time. TTFB includes connection setup when unobservable.
   start(target: string, model: string, stream: boolean, tokens: number, queueMs: number,
-    transport?: { connection: Connection; connectMs?: number }) {
+    transport?: { connection: Connection; connectMs?: number }, policy?: ShadowPolicy) {
     const dimensions = { target: label(target), model: label(model), stream, band: promptBand(tokens),
       connection: transport?.connection ?? "unknown" };
     const key = JSON.stringify(dimensions);
@@ -75,6 +77,20 @@ export class UpstreamStages {
           if (this.cells.size >= 128) this.cells.delete(this.cells.keys().next().value!);
           cell = new Cell(dimensions);
           this.cells.set(key, cell);
+        }
+        // Pure retrospective evaluation: no timers, signals, or router references.
+        if (policy?.enabled) {
+          const end = this.now();
+          const connect = transport?.connection === "new" ? transport.connectMs : undefined;
+          const scale = tokens < 2000 ? 1 : tokens <= 8000 ? 2 : 4;
+          const breached = connect !== undefined && connect > policy.connect_ms ? "connect"
+            : (headers ?? end) - started > policy.ttfb_ms * scale ? "ttfb"
+            : stream && headers !== undefined && (useful ?? end) - headers > policy.pre_ttft_ms * scale ? "pre_ttft" : null;
+          cell.shadow.evaluated++;
+          if (breached) {
+            cell.shadow[breached]++;
+            if (ok) cell.shadow.falsePositives++;
+          }
         }
         cell.queue.add(queueMs);
         if (transport?.connection === "new") cell.connect.add(transport.connectMs);

@@ -49,6 +49,12 @@ export const routingConfigSchema = z.object({
     lora_nonresident_mb: z.number().finite().nonnegative().optional(),
     workspace_bytes: z.number().int().nonnegative().optional(),
   })).optional(),
+  shadow_failover: z.object({
+    enabled: z.boolean().default(false),
+    connect_ms: z.number().positive().default(500),
+    ttfb_ms: z.number().positive().default(3000),
+    pre_ttft_ms: z.number().positive().default(5000),
+  }).optional(),
   optimizations: z.object({
     sticky_router: z.boolean().default(false),
     ewma_scorer: z.boolean().default(false),
