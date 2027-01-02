@@ -2,6 +2,11 @@
 
 ### Added
 - Record a bounded routing decision receipt in chat traces, distinguishing selection, first attempt and final target. Plan peek does not create inference traces.
+- Opt-in read-only Prometheus text surface at `GET /metrics` (`RORA_PROMETHEUS=1`), rendered from existing in-process counters with allowlisted low-cardinality labels.
+- Bounded background kill switch via `POST /admin/kill-switch` (pause/resume background class only).
+- `X-Rora-Overflow-Policy: reject` narrows saturation handling to rejection; unknown or ambiguous values fail before dispatch.
+- Chaos and fault-injection coverage for stream stalls, malformed frames, truncated EOF and abort races, plus `evals/chaos-resilience.ts` breaker and drain probes.
+- `docs/ROADMAP.md`: v0.9.4 candidates (deferred P1, Fast Failover Deterministico, P2) with evidence gates.
 
 ### Fixed
 - Honor the `privacy: "local_only"` chat field as well as `local_only: true`, matching plan preview.
