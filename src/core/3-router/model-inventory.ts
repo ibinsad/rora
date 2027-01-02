@@ -63,6 +63,11 @@ export const routingConfigSchema = z.object({
     max_wait_ms: z.number().int().nonnegative().default(30_000),
     limits: z.record(z.string(), z.object({ rpm: z.number().int().positive().optional(), tpm: z.number().int().positive().optional() }).strict()),
   }).strict().optional(),
+  // #2: per-session loop breaker. Absent (default) disables it.
+  session_breaker: z.object({
+    threshold: z.number().int().min(3).default(3),
+    window_ms: z.number().int().positive().default(60_000),
+  }).strict().optional(),
   optimizations: z.object({
     sticky_router: z.boolean().default(false),
     ewma_scorer: z.boolean().default(false),

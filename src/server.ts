@@ -29,6 +29,7 @@ import { cascadeSupported, decideCascade } from "./core/3-router/cascade";
 import { type ProfileContract } from "./core/3-router/models";
 import { estimateTokens } from "./core/3-router/context-guard";
 import { Pacer, paceRule, type PaceTicket } from "./core/3-router/pacer";
+import { SessionBreaker } from "./core/3-router/session-breaker";
 import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
 import { GpuGuard, type GpuSnapshot, type VramEstimateInput } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
@@ -429,6 +430,7 @@ export function createApp(deps: AppDeps = {}) {
   // v0.9.3 #21: background-class kill switch (in-memory, resets on restart).
   let backgroundPaused = false;
   const pacer = new Pacer();
+  const sessionBreaker = new SessionBreaker();
   const unifiedResolver = process.env.RORA_UNIFIED_RESOLVER === "true";
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
@@ -513,6 +515,7 @@ export function createApp(deps: AppDeps = {}) {
     routing: { live: liveCounters.routing(), ewma: ewmaScorer.entries(), t1: t1Guard.snapshot() },
     costs: liveCounters.costs(),
     ...(metrics ? { inferences: liveCounters.inferenceSnapshot(), lifecycle: lifecycleSnapshot() } : {}),
+    ...((publishedConfig?.routing ?? routing).session_breaker ? { session_breaker: sessionBreaker.snapshot() } : {}),
     ...(quota ? { quota: quotaSnapshot() } : {}),
   });
 
@@ -1145,6 +1148,20 @@ export function createApp(deps: AppDeps = {}) {
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
     const budget = authBudget.budgetCheck(body.app_id);
     if (!budget.ok) return c.json({ error: budget.error }, budget.status);
+
+    // #2: refuse a looping session before any contract, cache, quota or upstream work.
+    const sessionConfig = (publishedConfig?.routing ?? routing).session_breaker;
+    const loopSession = c.req.header("x-rora-session-id");
+    if (!sessionConfig) sessionBreaker.clear();
+    else if (loopSession) {
+      // Scoped by app so that equal ids from different tenants never share a breaker.
+      const blockedMs = sessionBreaker.check(JSON.stringify([auth.authenticatedAppId ?? body.app_id ?? null, loopSession]), body.messages, sessionConfig);
+      if (blockedMs > 0) {
+        c.header("Retry-After", String(Math.max(1, Math.ceil(blockedMs / 1000))));
+        const code = rejectDecision("session_loop_detected");
+        return c.json({ error: { message: code, type: "invalid_request_error", code } }, 429);
+      }
+    }
 
     // ---- E4 per-attempt contract enforcement (only when headers are present) ----
     if (e4ContractVersion !== undefined && e4ContractVersion !== "1") {
