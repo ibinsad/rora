@@ -68,3 +68,24 @@ test("peek is inert; JSON headers and split SSE useful delta are distinct, priva
     if (old === undefined) delete process.env.OLLAMA_URL; else process.env.OLLAMA_URL = old;
   }
 });
+import { idleGpu } from "./idle-gpu";
+
+test("local_only traffic is measured like any other, without content", async () => {
+  const old = process.env.OLLAMA_URL;
+  const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ choices: [{ message: { content: "ok" } }] }) });
+  try {
+    process.env.OLLAMA_URL = `http://127.0.0.1:${mock.port}`;
+    const app = createApp({ getPeerAddress: () => "127.0.0.1", gpuGuard: idleGpu() });
+    const r = await app.request("http://localhost/v1/chat/completions", { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ local_only: true, messages: [{ role: "user", content: "canary" }] }) });
+    expect(r.status).toBe(200);
+    const cells = (await (await app.request("http://localhost/v1/telemetry")).json()).upstream;
+    expect(cells).toHaveLength(1);
+    expect(cells[0].ttfb.count).toBe(1);
+    expect(JSON.stringify(cells)).not.toContain("canary");
+  } finally {
+    mock.stop(true);
+    if (old === undefined) delete process.env.OLLAMA_URL; else process.env.OLLAMA_URL = old;
+  }
+});

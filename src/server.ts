@@ -1794,7 +1794,7 @@ export function createApp(deps: AppDeps = {}) {
           if (quota && reservation !== undefined) {
             quota.markDispatchPossible(reservation);
           }
-          if (!localOnlyRequest) observation = upstreamStages.start(providerLabel, resolvedModel, true, promptTokens, leg === "primary" ? queueMs : 0, undefined, shadow);
+          observation = upstreamStages.start(providerLabel, resolvedModel, true, promptTokens, leg === "primary" ? queueMs : 0, undefined, shadow);
           const up = await engine.chatStream(upstreamReq, signal, observation?.headers);
           observation?.headers();
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
@@ -2025,7 +2025,7 @@ export function createApp(deps: AppDeps = {}) {
         if (quota && reservation !== undefined) {
           quota.markDispatchPossible(reservation);
         }
-        const observation = localOnlyRequest ? undefined : upstreamStages.start(physical.provider, physical.model, false, promptTokens, target === attempt.engine ? queueMs : 0, undefined, shadow);
+        const observation = upstreamStages.start(physical.provider, physical.model, false, promptTokens, target === attempt.engine ? queueMs : 0, undefined, shadow);
         try {
           const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); }, observation?.headers);
           signal.throwIfAborted();
