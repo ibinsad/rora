@@ -7,6 +7,9 @@ export interface T1Lease {
   readonly released: boolean;
 }
 
+export type T1Priority = "interactive" | "normal" | "background";
+const PRIORITY_RANK: Record<T1Priority, number> = { interactive: 0, normal: 1, background: 2 };
+
 export interface T1ConcurrencyGuardOptions {
   /** Numero massimo di lease T1 concorrenti (default 1, normalizzato >= 0). */
   maxConcurrentT1?: number;
@@ -14,6 +17,8 @@ export interface T1ConcurrencyGuardOptions {
   leaseTtlMs?: number;
   /** Hook invocato quando un lease scade per watchdog. */
   onLeaseExpired?: () => void;
+  /** Admissions queued after which a starving entry is promoted ahead of newer higher-rank entries (default 6). */
+  starveAdmissions?: number;
 }
 
 export interface T1GuardSnapshot {
@@ -28,13 +33,16 @@ export class T1ConcurrencyGuard {
   private readonly maxConcurrent: number;
   private readonly leaseTtlMs: number;
   private readonly onLeaseExpired?: () => void;
+  private readonly starveAdmissions: number;
   private active = 0;
-  private readonly queue: Array<() => void> = [];
+  private readonly queue: Array<{ rank: number; seq: number; aged: number; admit: () => void }> = [];
+  private seq = 0;
 
   constructor(opts: T1ConcurrencyGuardOptions = {}) {
     this.maxConcurrent = Math.max(0, Math.floor(opts.maxConcurrentT1 ?? 1));
     this.leaseTtlMs = opts.leaseTtlMs ?? 300_000;
     this.onLeaseExpired = opts.onLeaseExpired;
+    this.starveAdmissions = Math.max(1, Math.floor(opts.starveAdmissions ?? 6));
   }
 
   inFlight(): number {
@@ -64,13 +72,14 @@ export class T1ConcurrencyGuard {
     return this.isSaturated() || this.queue.length > 0 ? null : this.take();
   }
 
-  acquireQueued(signal?: AbortSignal, queueTimeoutMs = 30_000): Promise<T1Admission> {
+  acquireQueued(signal?: AbortSignal, queueTimeoutMs = 30_000, priority: T1Priority = "normal"): Promise<T1Admission> {
     if (signal?.aborted) return Promise.resolve("aborted");
     if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take());
     if (this.queueFull()) return Promise.resolve("full");
     return new Promise<T1Admission>(resolve => {
+      const entry = { rank: PRIORITY_RANK[priority], seq: this.seq++, aged: 0, admit: () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take()); } };
       const remove = () => {
-        const index = this.queue.indexOf(admit);
+        const index = this.queue.indexOf(entry);
         if (index < 0) return false;
         this.queue.splice(index, 1);
         clearTimeout(timer);
@@ -78,10 +87,9 @@ export class T1ConcurrencyGuard {
         return true;
       };
       const abort = () => { if (remove()) resolve("aborted"); };
-      const admit = () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take()); };
       const timer = setTimeout(() => { if (remove()) resolve("timeout"); }, queueTimeoutMs);
       timer.unref?.();
-      this.queue.push(admit);
+      this.queue.push(entry);
       signal?.addEventListener("abort", abort, { once: true });
     });
   }
@@ -118,7 +126,17 @@ export class T1ConcurrencyGuard {
       if (closing) this.closing--;
       if (stalled) this.stalled--;
       this.active--;
-      while (!this.isSaturated() && this.queue.length) this.queue[0]!();
+      while (!this.isSaturated() && this.queue.length) {
+        let next = 0;
+        for (let i = 1; i < this.queue.length; i++) {
+          const a = this.queue[i]!, b = this.queue[next]!;
+          const ea = a.aged >= this.starveAdmissions ? -1 : a.rank;
+          const eb = b.aged >= this.starveAdmissions ? -1 : b.rank;
+          if (ea < eb || (ea === eb && a.seq < b.seq)) next = i;
+        }
+        for (let i = 0; i < this.queue.length; i++) if (i !== next) this.queue[i]!.aged++;
+        this.queue[next]!.admit();
+      }
       if (expiry) this.onLeaseExpired?.();
     };
     if (this.leaseTtlMs > 0) {

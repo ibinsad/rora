@@ -28,7 +28,7 @@ import { type ProfileContract } from "./core/3-router/models";
 import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
 import { GpuGuard, type GpuSnapshot, type VramEstimateInput } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
-import { T1ConcurrencyGuard, type T1Lease } from "./core/3-router/t1-concurrency";
+import { T1ConcurrencyGuard, type T1Lease, type T1Priority } from "./core/3-router/t1-concurrency";
 import { assertLoopbackUrl } from "./core/0-gateway/resilience"; // Added for egress guard - REMOVE LATER
 import { scanLocalModels, findAdaptersForKeyword, downloadAdapter, extractFamilyKeyword } from "./core/3-router/lora-scanner";
 import {
@@ -322,6 +322,8 @@ export interface AppDeps {
   /** Commit 10: shared cap on total physical bytes read upstream. Default: none. */
   maxUpstreamBytes?: number;
   t1Guard?: T1ConcurrencyGuard;
+  /** v0.9.3: app ids granted X-Rora-Priority: interactive (verified grant, no self-promotion). */
+  interactiveGrantApps?: readonly string[];
   /** v0.6.1: per-app 429 cooldown. Fresh instance per createApp call — never global. */
   rateLimitCooldown?: RateLimitCooldown;
   /** v0.6.2: planner override for tests — defaults to the real classifyL0.
@@ -1040,6 +1042,10 @@ export function createApp(deps: AppDeps = {}) {
     const e4ExpectedGeneration = c.req.header("X-Rora-Expected-Generation");
     const e4MaxCostMicrousd = c.req.header("X-Rora-Max-Cost-Microusd");
     const e4OpId = c.req.header("X-Rora-Op-Id");
+    const prioRaw = c.req.header("X-Rora-Priority");
+    if (prioRaw !== undefined && prioRaw !== "interactive" && prioRaw !== "normal" && prioRaw !== "background") {
+      return c.json({ error: { message: "invalid_priority", type: "invalid_request_error", code: "invalid_priority" } }, 400);
+    }
     const hasContract = e4Headers.some(h => c.req.header(h) !== undefined);
     let e4OpRegistered = false;
     const handle = async ():Promise<Response> => {
@@ -1068,6 +1074,7 @@ export function createApp(deps: AppDeps = {}) {
     }
 
     const auth = authBudget.validate(body.app_id, c.req.header("authorization"), c.req.header("x-rora-key"));
+    const priority: T1Priority = prioRaw === "interactive" && !(deps.interactiveGrantApps ?? []).includes(auth.authenticatedAppId ?? "") ? "normal" : (prioRaw ?? "normal") as T1Priority;
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
     const budget = authBudget.budgetCheck(body.app_id);
     if (!budget.ok) return c.json({ error: budget.error }, budget.status);
@@ -1597,7 +1604,7 @@ export function createApp(deps: AppDeps = {}) {
       };
       try {
         if (tier === "T1" && t1QueueEnabled) {
-          const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()));
+          const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()), priority);
           if (typeof admission !== "string") t1Lease = admission;
           if (queueStop.signal.aborted) {
             receipts.finish?.("retry");
