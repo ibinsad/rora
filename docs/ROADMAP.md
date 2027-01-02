@@ -1,20 +1,18 @@
-# Roadmap v0.9.4 — candidati (solo documentazione)
+# Roadmap v0.9.5 — candidati (solo documentazione)
 
-Nessuna implementazione qui: ogni voce richiede prova minima e decisione go/no-go prima dell'investimento. Stato v0.9.3: P0 complete, P1 realize #21/#40/#47/#49, differite le cinque P1 sotto.
+Nessuna implementazione qui: ogni voce richiede prova minima e decisione go/no-go prima dell'investimento. Stato v0.9.4: realizzate #2, #18, #35 (opt-in, disattivate di default) e l'osservazione shadow del Fast Failover.
 
-## P1 differite da v0.9.3
+## Differite a v0.9.5
 
 | ID | Problema | Prova richiesta prima | Soglia / go-no-go | Rischio |
 |---|---|---|---|---|
-| #2 Circuit breaker per job/sessione | Errore ripetuto per sessione blocca tutto il target invece della sola sessione. | Identità stabile di sessione e prova di loop distinti dai retry leciti. | Go solo se loop osservati ≥3 su finestra definita senza falsi positivi da retry. | Falso open blocca traffico legittimo. |
-| #18 Context Cliff Guard | Overflow contesto non rilevato prima del dispatch; risposte degradate silenziose. | Evidenza di overflow misurata e stime validate per famiglia di modelli. | Go se stima entro ±10% sul overflow reale osservato. | Stima errata causa rifiuti ingiustificati o overflow non catturato. |
 | #31 Webhook anomalie | Nessuna notifica esterna su errori ripetuti; rilevamento solo polling. | Politica egress esplicita, controllo rumore, dati minimizzati. | Go se rumore ≤1 notifica per finestra e payload senza segreti. | Egress indesiderato o leak nel webhook. |
 | #32 Scoped API keys per agente | Chiave unica condivisa; niente revoca granulare né attribuzione per agente. | Ciclo di vita, revoca e modello di autorizzazione dedicato (non confondere con scope ledger). | Go se revoca verificata in <60 s e attribuzione corretta nei trace. | Chiave compromessa irrevocabile o attribuzione errata. |
-| #35 Pacing RPM/TPM | Burst oltre limiti provider causano 429 a raffica. | Misure di burst, limiti affidabili e confronto con cooldown esistente. | Go se pacing elimina 429 burst senza aumentare p95 oltre soglia concordata. | Throttling inutile se limiti sovrastimati. |
+| #18 tokenizer Qwen | La stima `cl100k_base` sbaglia da -25% a +92% su Qwen locale. | Tokenizer per famiglia e overflow misurato. | Go se stima entro ±10% sul modello reale. | Rifiuti ingiustificati o overflow non catturato. |
 
-## Fast Failover Deterministico (candidato v0.9.4)
+## Fast Failover Deterministico (dopo lo shadow)
 
-Timeout a 3 stadi `connect`/`ttfb`/`pre_ttft` proporzionale alla dimensione dell'input; breaker selettivo distinguendo errori certi (connection refused, 5xx) dal singolo timeout pre-TTFT; raccolta p50/p95/p99 reali per target e fascia prompt; modalità `shadow` osservativa prima del tuning, abilitata via config hot-reload. Prova minima: trace con stadi misurati su ≥50 richieste per target/fascia. Go se shadow mostra riduzione TTFT p95 senza nuovi errori. Rischio: timeout troppo stretti su prompt grandi.
+v0.9.4 misura gli stadi e conta i timeout ipotetici. Enforcement solo se lo shadow su traffico reale mostra riduzione TTFT p95 senza nuovi errori (≥50 richieste per target/fascia). Rischio: timeout troppo stretti su prompt grandi.
 
 ## P2 candidati
 

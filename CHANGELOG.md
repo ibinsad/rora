@@ -1,13 +1,17 @@
-## [Unreleased] - v0.9.4
+## [0.9.4] - 2027-01-02
 
 ### Added
 - `/v1/telemetry` `upstream`: connect/TTFB/pre-TTFT percentiles per hashed target and model, stream mode and prompt band; p99 is flagged indicative under 1000 samples.
 - `shadow_failover` routing block (hot reload, off by default): counts hypothetical stage timeouts and false positives without changing dispatch, quota, breaker or sticky state.
 - Context Cliff Guard (#18): optional `context_limits` routing map (physical model id to tokens). When the estimated prompt, tools and client `max_tokens` exceed the selected model's limit, the request gets `400 context_length_exceeded` before quota admission or any upstream call; fallbacks that cannot fit are dropped. Identical cached responses are still served.
+- RPM/TPM pacing (#35): optional `pacing` routing block (`window_ms`, `max_wait_ms`, `limits` keyed by `provider` or `provider/model`; hot reload, off by default). Requests queue FIFO per limit before T1, quota and dispatch. With `X-Rora-Overflow-Policy: reject`, or when the wait cannot fit, they get `429 pacing_rejected` / `pacing_timeout` with `Retry-After`; an estimate above the whole TPM limit gets `400 pacing_request_too_large`. Client abort and the background kill switch leave no slot behind.
+- Per-session loop breaker (#2): optional `session_breaker` routing block (`threshold` >= 3, `window_ms`; off by default). When a transcript ends with the same tool cycle (calls, arguments and results, up to four cycles per repetition) repeated at least `threshold` times, that app-scoped `X-Rora-Session-Id` gets `429 session_loop_detected` for one window. Resent requests add no evidence. `/v1/telemetry` adds aggregate `session_breaker` counters while enabled.
 
 ### Known limitations
 - The token estimate uses `cl100k_base` and is within ±10% of `tiktoken` reference counts only. Against a local Qwen model it ranged from -25% (code) to +92% (Japanese), so do not enable `context_limits` for Qwen until a model-family tokenizer is available.
 - Per-message framing and non-text parts are approximated; server-side default `max_tokens` is not reserved.
+- Pacing state is in memory and per process. TPM uses the same estimate as above; it is corrected with reported usage for non-streaming responses and for streams that send a usage event within a single chunk.
+- The loop breaker only sees tool cycles present in the transcript: repeated plain-text answers and clients that do not send `X-Rora-Session-Id` are not covered.
 
 ## [0.9.3] - 2027-01-02
 
