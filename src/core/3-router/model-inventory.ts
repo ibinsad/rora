@@ -55,6 +55,8 @@ export const routingConfigSchema = z.object({
     ttfb_ms: z.number().positive().default(3000),
     pre_ttft_ms: z.number().positive().default(5000),
   }).optional(),
+  // #18: context window per physical model id. Absent (default) disables the guard.
+  context_limits: z.record(z.string(), z.number().int().positive()).optional(),
   optimizations: z.object({
     sticky_router: z.boolean().default(false),
     ewma_scorer: z.boolean().default(false),

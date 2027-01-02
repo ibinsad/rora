@@ -1,3 +1,14 @@
+## [Unreleased] - v0.9.4
+
+### Added
+- `/v1/telemetry` `upstream`: connect/TTFB/pre-TTFT percentiles per hashed target and model, stream mode and prompt band; p99 is flagged indicative under 1000 samples.
+- `shadow_failover` routing block (hot reload, off by default): counts hypothetical stage timeouts and false positives without changing dispatch, quota, breaker or sticky state.
+- Context Cliff Guard (#18): optional `context_limits` routing map (physical model id to tokens). When the estimated prompt, tools and client `max_tokens` exceed the selected model's limit, the request gets `400 context_length_exceeded` before quota admission or any upstream call; fallbacks that cannot fit are dropped. Identical cached responses are still served.
+
+### Known limitations
+- The token estimate uses `cl100k_base` and is within ±10% of `tiktoken` reference counts only. Against a local Qwen model it ranged from -25% (code) to +92% (Japanese), so do not enable `context_limits` for Qwen until a model-family tokenizer is available.
+- Per-message framing and non-text parts are approximated; server-side default `max_tokens` is not reserved.
+
 ## [0.9.3] - 2027-01-02
 
 ### Added

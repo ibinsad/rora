@@ -21,6 +21,7 @@
   },
   "bin": { "rora": "src/cli/index.ts" },
   "dependencies": {
+    "gpt-tokenizer": "4.1.2",
     "hono": "^4.6.0",
     "yaml": "^2.6.0",
     "zod": "^3.24.0",

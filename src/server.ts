@@ -27,6 +27,7 @@ import { DispatchBudget, targetIdentity } from "./core/3-router/dispatch-budget"
 import { hedgeEligible, raceSseHedge, type HedgeLeg } from "./core/3-router/hedge";
 import { cascadeSupported, decideCascade } from "./core/3-router/cascade";
 import { type ProfileContract } from "./core/3-router/models";
+import { estimateTokens } from "./core/3-router/context-guard";
 import { createNormalizingReader, needsReasoningRewrite, separateNonStreamReasoning } from "./core/3-router/sse-normalizer";
 import { GpuGuard, type GpuSnapshot, type VramEstimateInput } from "./core/3-router/gpu-guard";
 import { executePlan, redactSensitiveText } from "./core/5-executor/executor";
@@ -1555,8 +1556,20 @@ export function createApp(deps: AppDeps = {}) {
         }
       }
     }
+    // #18: reject overflow before quota admission or any upstream call; drop fallbacks that cannot fit.
+    const contextLimits = (selectionConfig?.routing ?? routing).context_limits;
+    let overflows = (_model: string) => false;
+    if (contextLimits) {
+      const needed = await estimateTokens(messages, body.tools) + (body.max_completion_tokens ?? body.max_tokens ?? 0);
+      overflows = (model) => Object.hasOwn(contextLimits, model) && needed > contextLimits[model]!;
+      if (overflows(first.model)) {
+        receipts.finish?.("retry");
+        return c.json({ error: { message: `estimated ${needed} tokens exceed the context limit of the selected model`, type: "invalid_request_error", code: rejectDecision("context_length_exceeded") } }, 400);
+      }
+      for (let i = attempts.length - 1; i > 0; i--) if (overflows(attempts[i]!.model)) attempts.splice(i, 1);
+    }
     const hedgeTarget = first.tier === "T2" && first.billing === "free" && selectedProfile && optimizations.allow_duplicate && optimizations.hedge_after_ms > 0
-      ? profileAlternatives.find(target => target.tier === 2 && target.billing === "free" && target.cloud &&
+      ? profileAlternatives.find(target => target.tier === 2 && target.billing === "free" && target.cloud && !overflows(target.id) &&
         (target.id !== first.model || targetProvider(target) !== first.provider))
       : undefined;
     const hedgeDecision = hedgeEligible({
