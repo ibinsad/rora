@@ -40,8 +40,8 @@ export interface ChatCompletion {
 }
 
 export type ChatEngine = ExecutionEngine & {
-  chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void): Promise<ChatCompletion>;
-  chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response>;
+  chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void, onHeaders?: () => void): Promise<ChatCompletion>;
+  chatStream(req: ChatRequest, signal?: AbortSignal, onHeaders?: () => void): Promise<Response>;
 };
 
 export function sanitizeBearerToken(raw: string | undefined): string {
@@ -106,8 +106,9 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
         return { step_id: step.id, ok: false, error: String(e) };
       }
     },
-    async chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void): Promise<ChatCompletion> {
+    async chat(req: ChatRequest, signal?: AbortSignal, charge?: (bytes: number) => void, onHeaders?: () => void): Promise<ChatCompletion> {
       const r = await post(req, false, signal);
+      onHeaders?.();
       if (!r.ok) {
         void r.body?.cancel().catch(() => {});
         throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });
@@ -119,8 +120,9 @@ export function createOpenAiCompatEngine(name: string, urlEnv: string, defaultUr
       }
       return completion;
     },
-    async chatStream(req: ChatRequest, signal?: AbortSignal): Promise<Response> {
+    async chatStream(req: ChatRequest, signal?: AbortSignal, onHeaders?: () => void): Promise<Response> {
       const r = await post(req, true, signal);
+      onHeaders?.();
       if (!r.ok) {
         void r.body?.cancel().catch(() => {});
         throw Object.assign(new Error(`upstream ${r.status}`), { retryAfter: r.headers.get("Retry-After") });

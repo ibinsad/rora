@@ -1,5 +1,6 @@
 import { normalizeProviderPayload, resolveReasoningEffort, resolveSampling, gateEffort, gateSampling, checkMaxTokens, type EffortGateResult, type EffortContract } from "./core/3-router/param-normalizer";
 import { readSsePrefix } from "./core/3-router/sse-pre-ttft";
+import { UpstreamStages } from "./core/4-telemetry/upstream-stages";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -500,7 +501,9 @@ export function createApp(deps: AppDeps = {}) {
     }
     return undefined;
   };
+  const upstreamStages = new UpstreamStages();
   const telemetrySnapshot = () => ({
+    upstream: upstreamStages.snapshot(),
     background_paused: backgroundPaused,
     gpu: gpuGuard.getSnapshot(),
     providers: { breakers: [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state, failures: cb.failureCount() })) },
@@ -1501,6 +1504,7 @@ export function createApp(deps: AppDeps = {}) {
       }
     }
 
+    const promptTokens = Math.ceil(messages.reduce((n, m) => n + extractTextContent(m.content).length, 0) / 4);
     // Preserve legacy wire payload and operator-ordered fallbacks without a second dispatch path.
     const legacyJson = !body.stream && !deps.gpuGuard && !deps.t1Guard && deps.preTtftTimeoutMs === undefined && tierResolve.tier !== "T1" && !privateRequest;
     stage("executor");
@@ -1663,9 +1667,12 @@ export function createApp(deps: AppDeps = {}) {
           else release();
         }
       };
+      let queueMs = 0;
       try {
         if (tier === "T1" && t1QueueEnabled && overflowPolicy !== "reject") {
+          const queuedAt = performance.now();
           const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()), priority);
+          queueMs = performance.now() - queuedAt;
           if (typeof admission !== "string") t1Lease = admission;
           if (queueStop.signal.aborted) {
             receipts.finish?.("retry");
@@ -1746,10 +1753,12 @@ export function createApp(deps: AppDeps = {}) {
           }
           const upstream = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let observation: ReturnType<UpstreamStages["start"]> | undefined;
           let cleaned = false;
           const cleanup = (reason?: unknown) => {
             if (cleaned) return;
             cleaned = true;
+            observation?.finish(false);
             clearTimeout(timer);
             upstream.abort();
             const state = legStates.get(leg);
@@ -1784,13 +1793,18 @@ export function createApp(deps: AppDeps = {}) {
           if (quota && reservation !== undefined) {
             quota.markDispatchPossible(reservation);
           }
-          const up = await engine.chatStream(upstreamReq, signal);
+          if (!localOnlyRequest) observation = upstreamStages.start(providerLabel, resolvedModel, true, promptTokens, leg === "primary" ? queueMs : 0);
+          const up = await engine.chatStream(upstreamReq, signal, observation?.headers);
+          observation?.headers();
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           const transport = reader;
           reader = {
             async read() {
               const result = await transport.read();
-              if (!result.done) chargeBytes(result.value.byteLength);
+              if (!result.done) {
+                chargeBytes(result.value.byteLength);
+                observation?.chunk(result.value);
+              }
               return result;
             },
             cancel: (reason?: unknown) => transport.cancel(reason),
@@ -1864,6 +1878,7 @@ export function createApp(deps: AppDeps = {}) {
           clearTimeout(idle);
           signal.removeEventListener("abort", onAbort);
           const completed = !cancel || reason === TRANSLATED_DONE;
+          observation?.finish(completed);
           decision.terminal_reason = completed ? "completed" : clientCancelled || c.req.raw.signal.aborted ? "client_abort" : "stream_failed";
           if (cancel) cleanup(reason);
           try { finishAttempt(); } finally { finishRequest(completed); }
@@ -2009,12 +2024,16 @@ export function createApp(deps: AppDeps = {}) {
         if (quota && reservation !== undefined) {
           quota.markDispatchPossible(reservation);
         }
-        const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); });
-        signal.throwIfAborted();
-        // In-process engines may return objects without a transport reader.
-        if (!metered) chargeBytes(Buffer.byteLength(JSON.stringify(result)));
-        decision.final_target = receiptTarget(physical.tier, physical.provider, physical.model);
-        return result;
+        const observation = localOnlyRequest ? undefined : upstreamStages.start(physical.provider, physical.model, false, promptTokens, target === attempt.engine ? queueMs : 0);
+        try {
+          const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); }, observation?.headers);
+          signal.throwIfAborted();
+          // In-process engines may return objects without a transport reader.
+          if (!metered) chargeBytes(Buffer.byteLength(JSON.stringify(result)));
+          decision.final_target = receiptTarget(physical.tier, physical.provider, physical.model);
+          observation?.finish(true);
+          return result;
+        } finally { observation?.finish(false); }
       };
       const completion = await meteredChat(engine, abort.signal);
       const pricing = profileContract?.pricing;

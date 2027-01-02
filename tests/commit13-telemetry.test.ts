@@ -31,7 +31,8 @@ test("GET /v1/telemetry returns aggregates with zero live probes", async () => {
   const r = await app.request("/v1/telemetry");
   expect(r.status).toBe(200);
   const body = await r.json();
-  expect(Object.keys(body).sort()).toEqual(["background_paused", "costs", "gpu", "providers", "routing"]);
+  expect(Object.keys(body).sort()).toEqual(["background_paused", "costs", "gpu", "providers", "routing", "upstream"]);
+  expect(body.upstream).toEqual([]);
   expect(body.background_paused).toBe(false);
   expect(body.costs.window.estimatedSavingsUsd).toBe("unknown");
   expect(upstream).toHaveBeenCalledTimes(0);

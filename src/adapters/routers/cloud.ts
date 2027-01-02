@@ -124,13 +124,15 @@ export function createCloudEngine(target: CloudTarget): CloudEngine {
 
   return {
     name: `cloud:${target.provider}`,
-    async chat(req: ChatReq, signal?: AbortSignal, charge?: (bytes: number) => void) {
+    async chat(req: ChatReq, signal?: AbortSignal, charge?: (bytes: number) => void, onHeaders?: () => void) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, false)), signal });
+      onHeaders?.();
       if (!res.ok) throw await cleanUpstreamErr(target.provider, res);
       return readCompletion(res, charge);
     },
-    async chatStream(req: ChatReq, signal?: AbortSignal) {
+    async chatStream(req: ChatReq, signal?: AbortSignal, onHeaders?: () => void) {
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(buildCloudPayload(req, target.model, true)), signal });
+      onHeaders?.();
       if (!res.ok) throw await cleanUpstreamErr(target.provider, res);
       return res;
     },
