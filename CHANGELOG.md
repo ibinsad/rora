@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.9.3] - 2027-01-02
 
 ### Added
 - Record a bounded routing decision receipt in chat traces, distinguishing selection, first attempt and final target. Plan peek does not create inference traces.
