@@ -1706,8 +1706,11 @@ export function createApp(deps: AppDeps = {}) {
           const signal = AbortSignal.any([abort.signal, upstream.signal]);
           legStates.set(leg, { upstream });
           const sentAt = performance.now();
-          revalidateDispatch(target, vramReservationId !== null);
+          revalidateDispatch(target, vramReservationId !== null && !attemptFinished);
           beforeDispatch(target, providerLabel, selectedProfile?.id ?? null);
+          if (quota && reservation !== undefined) {
+            quota.markDispatchPossible(reservation);
+          }
           const up = await engine.chatStream(upstreamReq, signal);
           let reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array> = (up.body as unknown as ReadableStream<Uint8Array>).getReader() as unknown as import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
           const transport = reader;
@@ -1930,6 +1933,9 @@ export function createApp(deps: AppDeps = {}) {
         const physical = target === attempt.engine ? attempt : { ...attempt, engine: target, provider: target.name };
         revalidateDispatch(physical, vramReservationId !== null && !attemptFinished);
         beforeDispatch(physical, target.name, selectedProfile?.id ?? null);
+        if (quota && reservation !== undefined) {
+          quota.markDispatchPossible(reservation);
+        }
         const result = await target.chat(upstreamReq, signal, n => { metered = true; chargeBytes(n); });
         signal.throwIfAborted();
         // In-process engines may return objects without a transport reader.
