@@ -116,7 +116,7 @@ These switches default to **off**. Set them in the gateway process before startu
 | Switch | Effect when set to `true` |
 | --- | --- |
 | `RORA_T1_QUEUE_ENABLED` | Bound and serialize waiting work for the local GPU. |
-| `RORA_UNIFIED_RESOLVER` | Share profile resolution between chat and `POST /v1/plan?peek=true`. |
+| `RORA_UNIFIED_RESOLVER` | Expose resolved routing details on `POST /v1/plan?peek=true`. Chat enforces published profile restrictions regardless of this flag. |
 | `RORA_QUOTA_GUARD_ENABLED` | Enforce daily and weekly UTC caps using atomic SQLite WAL reservations. |
 | `RORA_INFERENCE_METRICS` | Expose `LiveCounters` under `inferences` at `GET /v1/telemetry`. |
 | `RORA_CLOUD_FALLBACK` | Permit configured cloud fallback on eligible non-private requests. Not a global ban on explicit cloud routes when off. |

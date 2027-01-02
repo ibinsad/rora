@@ -1,3 +1,12 @@
+## [Unreleased]
+
+### Added
+- Record a bounded routing decision receipt in chat traces, distinguishing selection, first attempt and final target. Plan peek does not create inference traces.
+
+### Fixed
+- Honor the `privacy: "local_only"` chat field as well as `local_only: true`, matching plan preview.
+- Enforce published chat profile restrictions even when `RORA_UNIFIED_RESOLVER` is off. A missing required capability returns `503 no_compatible_target` without dispatch; the flag only gates additional preview fields.
+
 ## [0.9.2] - 2027-01-01
 
 ### Added

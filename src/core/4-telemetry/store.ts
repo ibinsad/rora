@@ -10,7 +10,20 @@ export interface TraceStep {
   ms: number;
 }
 
+export interface DecisionReceipt {
+  config_generation: string | null;
+  requested_profile: import("../3-router/profile-selector").ProfileId | null;
+  selected_target: string | null;
+  first_attempt: string | null;
+  final_target: string | null;
+  privacy_floor: import("../2-planner/schema").PrivacyMode | "unknown";
+  rejection_reasons: string[];
+  fallback_reason: "target_changed" | "state_changed" | "retry" | null;
+  terminal_reason: string | null;
+}
+
 export interface TraceRecord {
+  decision_receipt?: DecisionReceipt;
   trace_id?: string;
   cache_status?: string;
   id: number;

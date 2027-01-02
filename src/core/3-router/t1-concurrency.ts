@@ -53,6 +53,7 @@ export class T1ConcurrencyGuard {
 
   private expiredCount = 0;
   waiting(): number { return this.queue.length; }
+  queueFull(): boolean { return this.maxConcurrent === 0 || this.queue.length >= 3; }
   expirations(): number { return this.expiredCount; }
 
   snapshot(): T1GuardSnapshot {
@@ -66,7 +67,7 @@ export class T1ConcurrencyGuard {
   acquireQueued(signal?: AbortSignal, queueTimeoutMs = 30_000): Promise<T1Admission> {
     if (signal?.aborted) return Promise.resolve("aborted");
     if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take());
-    if (this.maxConcurrent === 0 || this.queue.length >= 3) return Promise.resolve("full");
+    if (this.queueFull()) return Promise.resolve("full");
     return new Promise<T1Admission>(resolve => {
       const remove = () => {
         const index = this.queue.indexOf(admit);

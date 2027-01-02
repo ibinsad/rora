@@ -3,6 +3,7 @@ import { ollamaEngine } from "../src/adapters/routers/ollama";
 import { defaultRoutingConfig, ModelInventory, routingConfigSchema } from "../src/core/3-router/model-inventory";
 import { GpuGuard } from "../src/core/3-router/gpu-guard";
 import { defaultModelProfilesConfig } from "../src/core/3-router/models";
+import { ConfigSnapshotStore } from "../src/core/3-router/config-snapshot";
 import { createApp } from "../src/server";
 
 const env = {
@@ -32,10 +33,14 @@ function fixture(complete: () => string) {
   const config = defaultRoutingConfig();
   config.optimizations.cascade_on_schema_error = true;
   config.optimizations.cascade_max_attempts = 1;
-  const configSpy = spyOn(ModelInventory.prototype, "getConfig").mockReturnValue(config);
+  const store = new ConfigSnapshotStore({ routingPath: "unused", profilesPath: null });
+  const configSpy = spyOn(store, "reload").mockReturnValue({ ok: true, changed: true, snapshot: {
+    routing: config, profiles: defaultModelProfilesConfig(), generation: "test-generation", routingHash: "test", profilesHash: "test", seq: 1,
+  } });
   const app = (() => {
     try {
       return createApp({
+        configSnapshotStore: store,
         ollama: {
           ...ollamaEngine,
           async chat(req) {
@@ -154,11 +159,13 @@ for (const enough of [false, true]) test(`configured GPU admission and priced sc
   profiles.profiles.find(p => p.id === "rora:code")!.pricing = { input_per_mtok: 1, output_per_mtok: 2 };
   const guard = new GpuGuard({});
   const snap = spyOn(guard, "getSnapshot").mockReturnValue({ ...guard.getSnapshot(), effectiveState: "IDLE", state: "IDLE", isStale: false, vramFreeMb: enough ? 100 : 10, vramTotalMb: 100 });
-  const cfg = spyOn(ModelInventory.prototype, "getConfig").mockReturnValue(config);
-  const prof = spyOn(ModelInventory.prototype, "getProfiles").mockReturnValue(profiles);
+  const store = new ConfigSnapshotStore({ routingPath: "unused", profilesPath: null });
+  const published = spyOn(store, "reload").mockReturnValue({ ok: true, changed: true, snapshot: {
+    routing: config, profiles, generation: "test-generation", routingHash: "test", profilesHash: "test", seq: 1,
+  } });
   const seen: number[] = [];
   try {
-    const app = createApp({ gpuGuard: guard, ollama: { ...ollamaEngine, async chat(req) {
+    const app = createApp({ configSnapshotStore: store, gpuGuard: guard, ollama: { ...ollamaEngine, async chat(req) {
       seen.push(guard.outstandingReservationBytes());
       return { id: "mock", object: "chat.completion", created: 1, model: req.model,
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
@@ -184,7 +191,7 @@ for (const enough of [false, true]) test(`configured GPU admission and priced sc
       expect(result.headers.get("X-Rora-Estimated-Cost-Usd")).toBe("0.000040");
     }
     expect(guard.outstandingReservationBytes()).toBe(0);
-  } finally { cfg.mockRestore(); prof.mockRestore(); snap.mockRestore(); }
+  } finally { published.mockRestore(); snap.mockRestore(); }
 });
 
 test("POST /v1/messages rejects mismatched contract version predispatch", async () => {

@@ -11,7 +11,7 @@ const CHAT = "/v1/chat/completions";
 // Shell environment may carry SEMANTIC_ROUTER_URL / cloud fallbacks; profile
 // dispatch tests must run on the injected mock engine only.
 const savedEnv: Record<string, string | undefined> = {};
-for (const key of ["SEMANTIC_ROUTER_URL", "RORA_CLOUD_FALLBACK", "CLOUD_FALLBACKS", "OLLAMA_MODEL"]) {
+for (const key of ["SEMANTIC_ROUTER_URL", "RORA_CLOUD_FALLBACK", "CLOUD_FALLBACKS", "OLLAMA_MODEL", "OLLAMA_URL"]) {
   savedEnv[key] = process.env[key];
   delete process.env[key];
 }
@@ -139,11 +139,11 @@ test.each(["qwen2.5-coder-3b", "rora-fast"])("unified peek and dispatch agree fo
   }
 });
 
-test("peek and dispatch share only the last published valid configuration", async () => {
+test.each([true, false])("published capability contract is enforced with unified resolver = %s", async (unified) => {
   const previous = process.env.RORA_UNIFIED_RESOLVER;
   const previousOllama = process.env.OLLAMA_URL;
   const dir = await mkdtemp(join(tmpdir(), "rora-profile-publish-"));
-  process.env.RORA_UNIFIED_RESOLVER = "true";
+  process.env.RORA_UNIFIED_RESOLVER = String(unified);
   process.env.OLLAMA_URL = `http://127.0.0.1:${upstream.port}`;
   try {
     const routingPath = join(dir, "routing.yaml");
@@ -156,21 +156,44 @@ test("peek and dispatch share only the last published valid configuration", asyn
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(json),
     });
     const preview = async () => (await post("/v1/plan?peek=true", { model, prompt: "hello", local_only: true })).json();
+    const traces = async () => (await gateway.request("/api/traces")).json() as Promise<Array<{ trace_id: string; decision_receipt: unknown }>>;
+    const assertPreview = async (expected: object) => {
+      const observed = await preview();
+      if (unified) expect(observed).toMatchObject(expected);
+      else expect(observed).not.toHaveProperty("available");
+    };
+    const chatRequest = () => post(CHAT, { model, privacy: "local_only", messages: [{ role: "user", content: "hello" }] });
     const before = received.length;
+    const traceIds = (await traces()).map(t => t.trace_id);
     const first = await (await gateway.request("/v1/contract")).json();
-    expect(await preview()).toMatchObject({ available: true, resolvedModel: "qwen2.5-coder-3b" });
+    await assertPreview({ available: true, resolvedModel: "qwen2.5-coder-3b" });
+    expect((await traces()).map(t => t.trace_id)).toEqual(traceIds);
+    expect(received).toHaveLength(before);
+    const positive = await chatRequest();
+    expect(positive.status).toBe(200);
+    expect(received.slice(before)).toEqual([expect.objectContaining({ model: "qwen2.5-coder-3b" })]);
+    const receipt = (await traces()).find(t => t.trace_id === positive.headers.get("X-Rora-Trace-Id"))?.decision_receipt as Record<string, unknown>;
+    expect(receipt).toMatchObject({ config_generation: first.generation, requested_profile: model, privacy_floor: "local_only",
+      rejection_reasons: [] });
+    expect(receipt.selected_target).toMatch(/^[a-f0-9]{24}$/);
+    expect(receipt.first_attempt).toBe(receipt.selected_target);
+    expect(receipt.final_target).toBe(receipt.first_attempt);
     await writeFile(profilesPath, "version: 1\nprofiles:\n  - id: rora:autofrontiergpu\n    require_capabilities: [unavailable_capability]\n");
-    expect(await preview()).toMatchObject({ available: true, resolvedModel: "qwen2.5-coder-3b" });
+    await assertPreview({ available: true, resolvedModel: "qwen2.5-coder-3b" });
     const second = await (await gateway.request("/v1/contract")).json();
     expect(second.generation).not.toBe(first.generation);
-    expect(await preview()).toMatchObject({ available: false, reason: "no_compatible_target" });
+    await assertPreview({ available: false, reason: "no_compatible_target" });
     await writeFile(profilesPath, "version: [invalid");
     expect(await (await gateway.request("/v1/contract")).json()).toEqual(second);
-    expect(await preview()).toMatchObject({ available: false, reason: "no_compatible_target" });
-    const chat = await post(CHAT, { model, local_only: true, messages: [{ role: "user", content: "hello" }] });
+    await assertPreview({ available: false, reason: "no_compatible_target" });
+    const chat = await chatRequest();
     expect(chat.status).toBe(503);
     expect(await chat.json()).toMatchObject({ error: { code: "no_compatible_target" } });
-    expect(received.length).toBe(before);
+    expect(received).toHaveLength(before + 1);
+    expect((await traces()).find(t => t.trace_id === chat.headers.get("X-Rora-Trace-Id"))?.decision_receipt).toMatchObject({
+      config_generation: second.generation, requested_profile: model, first_attempt: null, final_target: null,
+      terminal_reason: "no_compatible_target", rejection_reasons: ["no_compatible_target"],
+    });
   } finally {
     if (previous === undefined) delete process.env.RORA_UNIFIED_RESOLVER;
     else process.env.RORA_UNIFIED_RESOLVER = previous;
