@@ -27,7 +27,7 @@ export interface T1GuardSnapshot {
   saturated: boolean;
 }
 
-export type T1Admission = T1Lease | "aborted" | "full" | "timeout";
+export type T1Admission = T1Lease | "timeout" | "full" | "aborted" | "purged";
 
 export class T1ConcurrencyGuard {
   private readonly maxConcurrent: number;
@@ -35,7 +35,7 @@ export class T1ConcurrencyGuard {
   private readonly onLeaseExpired?: () => void;
   private readonly starveAdmissions: number;
   private active = 0;
-  private readonly queue: Array<{ rank: number; seq: number; aged: number; admit: () => void }> = [];
+  private readonly queue: Array<{ rank: number; seq: number; aged: number; admit: () => void; purge: () => void }> = [];
   private seq = 0;
 
   constructor(opts: T1ConcurrencyGuardOptions = {}) {
@@ -62,6 +62,12 @@ export class T1ConcurrencyGuard {
   private expiredCount = 0;
   waiting(): number { return this.queue.length; }
   queueFull(): boolean { return this.maxConcurrent === 0 || this.queue.length >= 3; }
+  /** v0.9.3 #21: resolve queued entries of one class without dispatch (kill switch). */
+  purge(priority?: T1Priority): number {
+    const matching = this.queue.filter(e => priority === undefined || PRIORITY_RANK[priority] === e.rank);
+    for (const e of matching) e.purge();
+    return matching.length;
+  }
   expirations(): number { return this.expiredCount; }
 
   snapshot(): T1GuardSnapshot {
@@ -77,7 +83,7 @@ export class T1ConcurrencyGuard {
     if (!this.isSaturated() && this.queue.length === 0) return Promise.resolve(this.take());
     if (this.queueFull()) return Promise.resolve("full");
     return new Promise<T1Admission>(resolve => {
-      const entry = { rank: PRIORITY_RANK[priority], seq: this.seq++, aged: 0, admit: () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take()); } };
+      const entry = { rank: PRIORITY_RANK[priority], seq: this.seq++, aged: 0, admit: () => { if (remove()) resolve(signal?.aborted ? "aborted" : this.take()); }, purge: () => { if (remove()) resolve("purged"); } };
       const remove = () => {
         const index = this.queue.indexOf(entry);
         if (index < 0) return false;

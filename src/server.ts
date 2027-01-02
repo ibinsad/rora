@@ -422,6 +422,8 @@ export function createApp(deps: AppDeps = {}) {
   const gpuGuard = deps.gpuGuard ?? new GpuGuard({});
   const t1Guard = deps.t1Guard ?? new T1ConcurrencyGuard({});
   const t1QueueEnabled = process.env.RORA_T1_QUEUE_ENABLED === "true";
+  // v0.9.3 #21: background-class kill switch (in-memory, resets on restart).
+  let backgroundPaused = false;
   const unifiedResolver = process.env.RORA_UNIFIED_RESOLVER === "true";
   // v0.6.1: per-app 429 cooldown (Retry-After). Zero-I/O, monotonic clock.
   const rateCooldown = deps.rateLimitCooldown ?? new RateLimitCooldown();
@@ -498,6 +500,7 @@ export function createApp(deps: AppDeps = {}) {
     return undefined;
   };
   const telemetrySnapshot = () => ({
+    background_paused: backgroundPaused,
     gpu: gpuGuard.getSnapshot(),
     providers: { breakers: [...breakers.entries()].map(([name, cb]) => ({ name, state: cb.state, failures: cb.failureCount() })) },
     routing: { live: liveCounters.routing(), ewma: ewmaScorer.entries(), t1: t1Guard.snapshot() },
@@ -561,6 +564,17 @@ export function createApp(deps: AppDeps = {}) {
     if (guard !== undefined) return guard;
     return c.json(telemetrySnapshot());
   });
+  // v0.9.3 #21: background-class kill switch (loopback peer only, in-memory).
+  app.post("/admin/kill-switch", async (c) => {
+    let body: { class?: string; action?: string } = {};
+    try { body = await c.req.json(); } catch { return c.json({ error: "invalid_body" }, 400); }
+    if (body.class !== "background") return c.json({ error: "unsupported_class" }, 400);
+    if (body.action === "pause") { backgroundPaused = true; t1Guard.purge("background"); }
+    else if (body.action === "resume") backgroundPaused = false;
+    else return c.json({ error: "invalid_action" }, 400);
+    return c.json({ background_paused: backgroundPaused });
+  });
+  app.get("/admin/kill-switch", (c) => c.json({ background_paused: backgroundPaused }));
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "rora", version: PACKAGE_VERSION })
   );
@@ -796,6 +810,11 @@ export function createApp(deps: AppDeps = {}) {
               : "malformed JSON";
       return c.json({ error: "invalid_body", detail }, 400);
     }
+    let overflowCount = 0;
+    let overflowValue = "";
+    for (const [k, v] of c.req.raw.headers) { if (k.toLowerCase() === "x-rora-overflow-policy") { overflowCount++; overflowValue = v; } }
+    if (overflowCount > 1 || overflowValue.includes(",")) return c.json({ error: { message: "ambiguous X-Rora-Overflow-Policy", type: "invalid_request_error", code: "ambiguous_overflow_policy" } }, 400);
+    if (overflowCount === 1 && overflowValue.trim().toLowerCase() !== "reject") return c.json({ error: { message: "invalid X-Rora-Overflow-Policy; expected reject", type: "invalid_request_error", code: "invalid_overflow_policy" } }, 400);
 
     // Commit 12: peek mode (query param or body flag) — zero side-effect: no
     // trace, no span, no breaker/EWMA/sticky mutation, no cache write.
@@ -1050,6 +1069,26 @@ export function createApp(deps: AppDeps = {}) {
     const prioRaw = c.req.header("X-Rora-Priority");
     if (prioRaw !== undefined && prioRaw !== "interactive" && prioRaw !== "normal" && prioRaw !== "background") {
       return c.json({ error: { message: "invalid_priority", type: "invalid_request_error", code: "invalid_priority" } }, 400);
+    }
+    // v0.9.3 #49: overflow policy restricts an already-authorized action only.
+    let overflowCount = 0;
+    let overflowValue = "";
+    for (const [k, v] of c.req.raw.headers) { if (k.toLowerCase() === "x-rora-overflow-policy") { overflowCount++; overflowValue = v; } }
+    let overflowPolicy: "reject" | null = null;
+    if (overflowCount > 1 || overflowValue.includes(",")) {
+      return c.json({ error: { message: "ambiguous X-Rora-Overflow-Policy: expected a single value", type: "invalid_request_error", code: "ambiguous_overflow_policy" } }, 400);
+    }
+    if (overflowCount === 1) {
+      const v = overflowValue.trim().toLowerCase();
+      if (v !== "reject") {
+        return c.json({ error: { message: "invalid X-Rora-Overflow-Policy; expected reject", type: "invalid_request_error", code: "invalid_overflow_policy" } }, 400);
+      }
+      overflowPolicy = v;
+    }
+    // v0.9.3 #21: background-class kill switch (in-memory, resets on restart).
+    if (prioRaw === "background" && backgroundPaused) {
+      rejectDecision("background_paused");
+      return c.json({ error: { message: "background class paused", type: "upstream_error", code: "background_paused" } }, 503);
     }
     const hasContract = e4Headers.some(h => c.req.header(h) !== undefined);
     let e4OpRegistered = false;
@@ -1624,7 +1663,7 @@ export function createApp(deps: AppDeps = {}) {
         }
       };
       try {
-        if (tier === "T1" && t1QueueEnabled) {
+        if (tier === "T1" && t1QueueEnabled && overflowPolicy !== "reject") {
           const admission = await t1Guard.acquireQueued(AbortSignal.any([requestSignal, queueStop.signal]), Math.min(30_000, budget.remainingMs()), priority);
           if (typeof admission !== "string") t1Lease = admission;
           if (queueStop.signal.aborted) {
@@ -1634,6 +1673,11 @@ export function createApp(deps: AppDeps = {}) {
           if (admission === "aborted" || c.req.raw.signal.aborted) {
             receipts.finish?.("retry");
             return c.json({ error: { message: "Client aborted", type: "upstream_error", code: "client_abort" } }, 499 as ContentfulStatusCode);
+          }
+          if (admission === "purged") {
+            receipts.finish?.("retry");
+            rejectDecision("background_paused");
+            return c.json({ error: { message: "background class paused", type: "upstream_error", code: "background_paused" } }, 503);
           }
           if (typeof admission === "string") {
             if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
@@ -1649,9 +1693,9 @@ export function createApp(deps: AppDeps = {}) {
         } else if (tier === "T1") {
           t1Lease = t1Guard.tryAcquire();
           if (!t1Lease) {
-            if (cascadeFromIndex >= 0 || hasTransportFallback) continue;
+            if (overflowPolicy !== "reject" && (cascadeFromIndex >= 0 || hasTransportFallback)) continue;
             c.header("Retry-After", "2");
-            const code = localOnlyRequest || gpuOnlyProfile ? "local_only_t1_busy" : "t1_busy";
+            const code = overflowPolicy === "reject" ? "t1_queue_full" : localOnlyRequest || gpuOnlyProfile ? "local_only_t1_busy" : "t1_busy";
             receipts.finish?.("retry");
             return c.json({ error: { message: code, type: "upstream_error", code } }, 503);
           }
